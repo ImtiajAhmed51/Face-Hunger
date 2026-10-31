@@ -244,11 +244,7 @@ def find_duplicate_groups(
         group_sim = max((max_sim[m] for m in members), default=threshold)
         group_items = []
         for m in sorted(members, key=lambda x: items[x]["id"]):
-            group_items.append(serialize(items[m], max(max_sim[m], group_sim) * 100 if max_sim[m] else group_sim * 100))
-        # Normalize similarity display to 0–100
-        for gi in group_items:
-            if "similarity" in gi and gi["similarity"] <= 1.0:
-                gi["similarity"] = round(gi["similarity"] * 100, 1)
+            group_items.append(serialize(items[m], max(max_sim[m], group_sim) if max_sim[m] else group_sim))
         groups.append(
             {
                 "type": "near",

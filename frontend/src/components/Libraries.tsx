@@ -167,7 +167,7 @@ function LibraryCard({ library, reload }: { library: Library; reload: () => void
 function LibrarySettingsDialog({ open, onClose, library, reload }: { open: boolean; onClose: () => void; library: Library; reload: () => void }) {
   const t = useT();
   const action = useAction();
-  const s = library.settings ?? { scan_videos: true, poll_minutes: 15, concurrency: 4, pause_on_battery: false };
+  const s = library.settings ?? { scan_videos: true, poll_minutes: 15, concurrency: 4, pause_on_battery: true };
   const [name, setName] = useState(library.name);
   const [videos, setVideos] = useState(s.scan_videos);
   const [poll, setPoll] = useState(String(s.poll_minutes));

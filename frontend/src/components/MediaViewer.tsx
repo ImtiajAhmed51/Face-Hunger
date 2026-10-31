@@ -1,5 +1,5 @@
 import { Button } from "@/components/primitives/button";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { Link } from "react-router-dom";
 import { dateLabel, mutate, percent, timeLabel } from "../api";
 import { useAction, useApp } from "../context";
@@ -517,10 +517,7 @@ function ViewerSession({ id, ids = [], timestamp, onClose, onNavigate, paging }:
                       media.width && media.height
                         ? `${media.width} / ${media.height}`
                         : undefined,
-                    maxWidth: zoom > 1 && media.kind === "photo" ? "none" :
-                      media.width && media.height
-                        ? `min(100%, ${(68 * media.width) / media.height}vh)`
-                        : "100%",
+                    ...(media.width && media.height ? { "--media-ratio": media.width / media.height } as CSSProperties : {}),
                   }}
                 >
                   {media.kind === "photo" ? (

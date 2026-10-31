@@ -114,16 +114,18 @@ def suggestions(db, store, cluster, matching_threshold, stats=None):
     centroid_floor = max(.40, base - .08)   # lenient: a human confirms every merge
     crop_floor = max(.50, base + .02)
     candidates = []
+    crops = [np.stack([v for _, v in samples[pid]]) for pid in ids]
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
             stats['pairs_compared'] += 1
             centroid = float(similarities[i, j])
-            cross = np.stack([v for _, v in samples[ids[i]]]) @ np.stack([v for _, v in samples[ids[j]]]).T
-            flat = np.sort(cross, axis=None)[::-1]
-            best, top3 = float(flat[0]), float(flat[:3].mean())
+            cross = crops[i] @ crops[j].T
+            best = float(cross.max())
             if centroid < centroid_floor and best < crop_floor:
                 stats['below_threshold'] += 1
                 continue
+            flat = cross.ravel()
+            top3 = float(np.partition(flat, -3)[-3:].mean()) if flat.size > 3 else float(flat.mean())
             candidates.append((.6 * best + .4 * centroid, centroid, best, top3, i, j, cross))
     candidates.sort(key=lambda item: item[0], reverse=True)
     result = []

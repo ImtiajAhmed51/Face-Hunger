@@ -20,6 +20,7 @@ from .netlib import LibraryOffline, probe, relative_identity, retry_io
 from .netscan import Prefetcher, walk
 from .scanner import authorized_root, resolve_inside
 from .video.tracker import FaceTracker
+from .ops.priority import lower_thread_priority
 
 Job = dict
 _process_guard = threading.Lock()
@@ -204,6 +205,7 @@ class Worker:
             return self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
 
     def _run(self, action):
+        lower_thread_priority()
         status, error = "completed", None
         try:
             with self._condition:

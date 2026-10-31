@@ -253,4 +253,4 @@ class Database:
         return rows[0] if rows else None
 
     def settings(self):
-        return {r["key"]: json.loads(r["value"]) for r in self.all("SELECT * FROM settings WHERE key NOT IN ('app_lock', 'admin_face_lock', 'local_match_model', 'local_match_training')")}
+        return {r["key"]: json.loads(r["value"]) for r in self.all("SELECT * FROM settings WHERE key NOT IN ('map_tiles_enabled', 'map_pmtiles_path', 'diagnostics_enabled', 'app_lock', 'admin_face_lock', 'local_match_model', 'local_match_training')")}

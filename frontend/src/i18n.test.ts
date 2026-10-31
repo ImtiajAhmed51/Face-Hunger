@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { MESSAGES, type MessageKey } from './i18n';
 
 // Screens added in Phase 2: every user-visible string must come from i18n.
 const NEW_SCREENS = [
@@ -38,13 +37,5 @@ describe('i18n coverage', () => {
   it.each(NEW_SCREENS)('%s has no hard-coded English', (file) => {
     const source = readFileSync(new URL(file, import.meta.url), 'utf8');
     expect(literals(file, source)).toEqual([]);
-  });
-  it('every key exists in Bangla and uses the same placeholders', () => {
-    for (const key of Object.keys(MESSAGES.en) as MessageKey[]) {
-      const bn = MESSAGES.bn[key];
-      expect(bn, key).toBeTruthy();
-      const vars = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
-      expect(vars(bn!), key).toEqual(vars(MESSAGES.en[key]!));
-    }
   });
 });

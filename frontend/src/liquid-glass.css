@@ -8,10 +8,10 @@
   --sidebar: rgba(255, 255, 255, 0.62);
   --ink: #17202B; --muted: #536176; --line: rgba(23, 32, 43, 0.10); --soft: rgba(23, 32, 43, 0.05);
   /* --teal is the app-wide accent token name; it carries the blue that passes AA as text. */
-  --teal: var(--fb-blue); --teal-hover: var(--fb-deep); --teal-wash: var(--fb-wash); --selected: var(--fb-wash);
+  --teal: #0A5CE0; --teal-hover: var(--fb-deep); --teal-wash: var(--fb-wash); --selected: var(--fb-wash);
   --accent-text: var(--fb-deep); --on-accent: #FFFFFF;
   --input: rgba(255, 255, 255, 0.78); --hover: rgba(8, 102, 255, 0.06);
-  --success: #15803D; --amber: #9A5B00; --red: #C81E1E;
+  --success: #15803D; --amber: #854D00; --red: #C81E1E;
   --amber-wash: #FFF4DB; --red-wash: #FDECEC;
   --glass: rgba(255, 255, 255, 0.62); --glass-strong: rgba(255, 255, 255, 0.86); --glass-edge: rgba(255, 255, 255, 0.85);
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(23, 32, 43, 0.04), inset 0 0 0 1px rgba(23, 32, 43, 0.06);
@@ -519,6 +519,23 @@ textarea { border-radius: 10px; font-size: 13px; }
 .check-label { min-height: 28px; }
 /* A lone switch next to other controls keeps the 24px minimum target. */
 .settings-section > .check-label input[type='checkbox'] { width: 24px; height: 24px; }
+/* Dialog headers and footers stay on screen while the body scrolls, so they need their own solid backing. */
+.dialog-header, .dialog-footer { background: var(--solid-surface); }
+.viewer-stage:not(.zoomed) .media-surface { max-width: min(100%, calc(var(--media-ratio, 99) * 68vh)); }
+/* A long video can list a thousand faces; those lists scroll on their own so File details stay in reach. */
+.viewer-faces { max-height: 280px; overflow-y: auto; overscroll-behavior: contain; }
+.viewer-details .video-insights { max-height: 420px; overflow-y: auto; overscroll-behavior: contain; }
+/* Viewer: the whole photo and its controls always fit; only the details column scrolls. */
+@media (min-width: 721px) {
+  .viewer-dialog[open] { display: flex; flex-direction: column; height: calc(100dvh - 32px); overflow: hidden; }
+  .viewer-dialog > .dialog-header { flex: none; }
+  .viewer-layout { flex: 1; min-height: 0; grid-template-rows: minmax(0, 1fr); }
+  .viewer-main { min-height: 0; height: 100%; }
+  .viewer-toolbar, .viewer-bottom { flex: none; }
+  .viewer-stage { min-height: 0; container-type: size; }
+  .viewer-stage:not(.zoomed) .media-surface { max-width: min(100cqw, calc(var(--media-ratio, 99) * 100cqh)); }
+  .viewer-details { height: 100%; max-height: none; overflow-y: auto; overscroll-behavior: contain; }
+}
 /* Headings inside panels stay small; badges over photographs need a solid backing to stay legible. */
 .settings-section h2, .privacy-card h2, .storage-card h2, .maintenance-card h2, .section-heading h2, .card-panel h2, .local-panel h2 { font-size: 16px; line-height: 1.25; }
 .settings-section h3, .storage-card h3, .maintenance-card h3, .card-panel h3 { font-size: 14px; }

@@ -48,7 +48,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const timers = useRef(new Set<ReturnType<typeof setTimeout>>());
   const notify = useCallback((text: string, error = false) => {
     const id = ++noticeId.current;
-    setNotices(current => [...current.slice(-3), { id, text, error }]);
+    // The same message twice is one notice, not a growing stack.
+    setNotices(current => [...current.filter(item => item.text !== text).slice(-3), { id, text, error }]);
     if (!error) {
       const timer = setTimeout(() => {
         timers.current.delete(timer);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -61,15 +62,18 @@ def get_cleanup():
 @router.post("/api/cleanup/check")
 def cleanup_check(request: Request):
     _require_csrf(request)
-    updated = 0
+    rows = db.all("SELECT m.id, m.path, l.path AS root FROM media m LEFT JOIN libraries l ON l.id=m.library_id "
+                  "WHERE m.deleted_at IS NULL")
+    # An offline library says nothing about its files: they stay as they are until it is back.
+    online = {root: services().libraries.probe(root)[0] for root in {r["root"] for r in rows if r["root"]}}
+    rows = [r for r in rows if not r["root"] or online[r["root"]]]
+    # Files on a network share are slow to check, so look first and write afterwards without holding the database.
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        missing = list(pool.map(lambda r: 0 if Path(r["path"]).is_file() else 1, rows))
     with db.connect() as conn:
-        for row in conn.execute("SELECT id, path FROM media WHERE deleted_at IS NULL"):
-            missing = 0 if Path(row["path"]).is_file() else 1
-            conn.execute("UPDATE media SET missing=? WHERE id=?", (missing, row["id"]))
-            if missing:
-                updated += 1
+        conn.executemany("UPDATE media SET missing=? WHERE id=?", [(flag, r["id"]) for flag, r in zip(missing, rows)])
     cluster.invalidate()
-    return {"checked": True, "missing_updated": updated}
+    return {"checked": True, "missing_updated": sum(missing), "skipped_offline": sum(not ok for ok in online.values())}
 
 
 @router.post("/api/cleanup/separate")

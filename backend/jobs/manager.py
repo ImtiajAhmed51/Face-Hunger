@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 
 
+from ..ops.priority import lower_thread_priority
+
 logger = logging.getLogger(__name__)
 
 PRIORITY = {"urgent": 10, "normal": 50, "background": 80}
@@ -256,6 +258,7 @@ class JobManager:
             tuple(kinds))
 
     def _loop(self) -> None:
+        lower_thread_priority()
         while True:
             with self._cond:
                 if self._stop:

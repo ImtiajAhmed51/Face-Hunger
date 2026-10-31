@@ -27,7 +27,7 @@ export function JobCard({ compact = false }: { compact?: boolean }) {
     : 0;
   if (compact)
     return (
-      <Link className="sidebar-job" to="/settings">
+      <Link className="sidebar-job" to="/settings" aria-label={active ? `${job.status === "paused" ? "Paused" : "Indexing"} ${progress}%` : `Scan ${job.status}`}>
         <span className={`status-dot ${active ? "active" : ""}`} />
         <span>
           {active

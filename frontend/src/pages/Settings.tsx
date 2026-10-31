@@ -22,7 +22,7 @@ import {
   PageHeader,
 } from "../components/ui";
 import { EngineStatus } from "./Home";
-import { LOCALES, getLocale, setLocale, useT, type Locale } from "../i18n";
+import { useT } from "../i18n";
 
 type AutotuneReport = {
   threshold: number;
@@ -497,7 +497,6 @@ export function Settings() {
           </section>
           <ModelRuntime />
           <VlmCard />
-          <LanguagePicker />
           {resource.data && <Preferences settings={resource.data} />}
           <Exclusions />
         </div>
@@ -628,22 +627,6 @@ function ModelRuntime() {
           )}
         </>
       )}
-    </section>
-  );
-}
-
-/** Interface language. */
-function LanguagePicker() {
-  const t = useT();
-  const [lang, setLang] = useState(getLocale());
-  return (
-    <section className="settings-section" aria-labelledby="language-heading">
-      <h2 id="language-heading" className="sr-only">{t("common.language")}</h2>
-      <label className="field">{t("common.language")}
-        <select value={lang} onChange={(event) => { const next = event.target.value as Locale; setLang(next); setLocale(next); }}>
-          {LOCALES.map((item) => <option key={item.value} value={item.value} lang={item.value}>{item.label}</option>)}
-        </select>
-      </label>
     </section>
   );
 }

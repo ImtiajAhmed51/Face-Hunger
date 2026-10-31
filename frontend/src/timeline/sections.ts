@@ -70,7 +70,7 @@ export function rowAt(rows: Row[], y: number): number {
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 export function sectionLabel(section: Pick<Section, 'from' | 'to'>, locale?: string): string {
-  if (!section.from) return locale === 'bn' ? 'তারিখ নেই' : 'No date';
+  if (!section.from) return 'No date';
   const fmt = (iso: string, opts: Intl.DateTimeFormatOptions) =>
     new Date(`${iso}T12:00:00`).toLocaleDateString(locale, opts);
   if (section.from === section.to) return fmt(section.from, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });

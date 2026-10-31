@@ -24,7 +24,7 @@ from ..netlib import classify, join_root, probe, protect, read_mounts, relative_
 
 logger = logging.getLogger(__name__)
 
-DEFAULTS = {"scan_videos": True, "poll_minutes": 15, "concurrency": 4, "pause_on_battery": False, "full_scan_hours": 24}
+DEFAULTS = {"scan_videos": True, "poll_minutes": 15, "concurrency": 4, "pause_on_battery": True, "full_scan_hours": 24}
 
 
 def on_battery() -> bool:
@@ -40,6 +40,7 @@ class LibraryManager:
     def __init__(self, services, *, mounts=read_mounts, probe_fn=probe, interval: float = 30.0):
         self.s = services
         self.mounts, self.probe, self.interval = mounts, probe_fn, interval
+        self._held_for_battery: Optional[int] = None
         self.offline_ids: set[int] = set()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -136,7 +137,33 @@ class LibraryManager:
                          ((name or "").strip()[:120] or None, None if ignored is None else json.dumps(ignored),
                           json.dumps({k: v for k, v in options.items() if DEFAULTS.get(k) != v}),
                           None if paused is None else int(bool(paused)), library_id))
+        if paused is not None:
+            self._control_running_scan(library_id, "pause" if paused else "resume")
         return self.describe(self.db.one("SELECT * FROM libraries WHERE id=?", (library_id,)))
+
+    def _control_running_scan(self, library_id: int, action: str) -> None:
+        """Pause and Resume apply to a scan already running on this library, not only to future ones."""
+        worker = self.s.worker
+        job_id = worker._job_id
+        job = self.db.one("SELECT library_id FROM jobs WHERE id=?", (job_id,)) if worker.busy and job_id else None
+        if job and job["library_id"] == library_id:
+            worker.control(job_id, action)
+
+    def _battery_guard(self) -> None:
+        """Hold a running scan while the Mac is on battery, and continue it once it is plugged back in."""
+        worker = self.s.worker
+        job_id = worker._job_id
+        job = self.db.one("SELECT library_id, status FROM jobs WHERE id=?", (job_id,)) if worker.busy and job_id else None
+        row = self.db.one("SELECT * FROM libraries WHERE id=?", (job["library_id"],)) if job and job["library_id"] else None
+        if not row or not self.options(row).get("pause_on_battery"):
+            return
+        battery = on_battery()
+        if battery and job["status"] == "running":
+            worker.control(job_id, "pause")
+            self._held_for_battery = job_id
+        elif not battery and self._held_for_battery == job_id and not row.get("paused"):
+            worker.control(job_id, "resume")
+            self._held_for_battery = None
 
     # -- online / offline -----------------------------------------------------------------
     def check(self, row: dict) -> bool:
@@ -178,6 +205,7 @@ class LibraryManager:
         """One pass of the monitor: update online/offline, follow remounts, start due scans."""
         now = now or datetime.now()
         report = {"online": [], "offline": [], "scans": [], "relinked": []}
+        self._battery_guard()
         for row in self.db.all("SELECT * FROM libraries ORDER BY id"):
             was_offline = row.get("status") == "offline"
             online = self.check(row)
