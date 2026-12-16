@@ -11,6 +11,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import numpy as np
+
 from . import duplicates as dup_mod
 from . import media_processing as media_io
 from . import metadata as metadata_mod
@@ -18,13 +20,98 @@ from .engine import deduplicate, iou
 from .imaging import NON_WEB_SUFFIXES
 from .netlib import LibraryOffline, probe, relative_identity, retry_io
 from .netscan import Prefetcher, walk
-from .scanner import authorized_root, resolve_inside
-from .video.tracker import FaceTracker
 from .ops.priority import lower_thread_priority
+from .scanner import authorized_root, resolve_inside
+from .services.thumbnails import new_face_crop
+from .video.tracker import FaceTracker
 
 Job = dict
+# Track members are matched to the track (leader or running mean) at matching_threshold minus
+# this slack, never below the floor; co-occurring different people score ~0.03 (99th pct ~0.33).
+TRACK_FLOOR_SLACK = 0.06
+TRACK_FLOOR_MIN = 0.32
 _process_guard = threading.Lock()
 
+
+
+
+# Video faces from blurred, shaky or badly visible moments are skipped (photos are not affected).
+# Calibrated on real videos: a face whose embedding no longer matches the rest of its own track is
+# the failure; it happened to 18-25% of faces below sharpness 45, to 7-9% of faces under ~50 px and
+# to ~40% of faces under detection 0.85, against ~1% for the faces kept.
+GROUP_EVERY = 120              # seconds between people updates during a scan (a few seconds each)
+GROUP_FIRST = 60               # the first people appear about a minute into a scan
+PHOTO_INDEX_SIDE = 1920        # large JPEGs are decoded to about this size for indexing
+
+VIDEO_FACE_DEFAULTS = {"video_min_sharpness": 45.0, "video_min_face_px": 48, "video_min_pose": 0.2,
+                       "video_min_detection": 0.85}
+
+
+def video_face_reason(face, settings) -> str | None:
+    """Why a video face is not usable, or None when it is clear enough to keep."""
+    def limit(key):
+        value = settings.get(key)
+        return float(VIDEO_FACE_DEFAULTS[key] if value is None else value)
+    sharpness = face.get("sharpness")
+    if sharpness is not None and sharpness == sharpness and float(sharpness) < limit("video_min_sharpness"):
+        return "blurred"
+    bbox = face.get("bbox") or (0, 0, 0, 0)
+    if min(float(bbox[2]), float(bbox[3])) < limit("video_min_face_px"):
+        return "too_small"
+    pose = face.get("pose")
+    if pose is not None and pose == pose and float(pose) < limit("video_min_pose"):
+        return "turned_away"
+    if float(face.get("detection", 1.0)) < limit("video_min_detection"):
+        return "unclear"
+    return None
+
+
+class ScanEta:
+    """Time left in a scan, from what this scan has measured so far.
+
+    Photos are indexed first and take about the same time each; videos come last and take time roughly in
+    proportion to their size. So: remaining photos x seconds per photo, plus remaining video megabytes x
+    seconds per megabyte. Until a few videos are done, the video rate is a rough prior (flagged as such).
+    Time spent paused is not counted, because only the work on each file is timed."""
+
+    PHOTO_PRIOR = 0.6          # seconds per photo
+    VIDEO_PRIOR = 0.25         # seconds per megabyte of video
+    MIN_PHOTOS, MIN_VIDEOS = 5, 3
+
+    def __init__(self, work, sizes):
+        self.left = {"photo": 0, "video": 0}
+        self.video_mb_left = 0.0
+        self.sizes = sizes
+        for path, kind in work:
+            key = "video" if kind == "video" else "photo"
+            self.left[key] += 1
+            if key == "video":
+                self.video_mb_left += (sizes.get(path) or 0) / 1e6
+        self.seconds = {"photo": 0.0, "video": 0.0}
+        self.count = {"photo": 0, "video": 0}
+        self.video_mb = 0.0
+
+    def done(self, path, kind, seconds):
+        key = "video" if kind == "video" else "photo"
+        self.left[key] = max(0, self.left[key] - 1)
+        self.seconds[key] += seconds
+        self.count[key] += 1
+        if key == "video":
+            mb = (self.sizes.get(path) or 0) / 1e6
+            self.video_mb += mb
+            self.video_mb_left = max(0.0, self.video_mb_left - mb)
+
+    def estimate(self) -> dict:
+        photo_rate = (self.seconds["photo"] / self.count["photo"]
+                      if self.count["photo"] >= self.MIN_PHOTOS else self.PHOTO_PRIOR)
+        measured = self.count["video"] >= self.MIN_VIDEOS and self.video_mb > 0
+        video_rate = self.seconds["video"] / self.video_mb if measured else self.VIDEO_PRIOR
+        photos = self.left["photo"] * photo_rate
+        videos = self.video_mb_left * video_rate
+        return {"eta_seconds": round(photos + videos), "eta_photo_seconds": round(photos),
+                "eta_video_seconds": round(videos), "eta_videos_left": self.left["video"],
+                "eta_photos_left": self.left["photo"],
+                "eta_estimated": (self.left["video"] > 0 and not measured) or self.count["photo"] < self.MIN_PHOTOS}
 
 class Cancelled(Exception):
     pass
@@ -37,6 +124,7 @@ class Worker:
         self._condition = threading.Condition()
         self._thread = None
         self._job_id = None
+        self._running_phase = "scanning"
         self._paused = self._cancelled = self._closing = False
         self._guard_fd = None
         self._errors = []
@@ -46,6 +134,9 @@ class Worker:
         self.on_video_progress = self._video_progress
         # Called as on_finished(status) when an index/reconcile job ends.
         self.on_finished = None
+        # Called during a long scan (every GROUP_EVERY seconds with new faces) so people appear as
+        # the scan goes, not only when it ends.
+        self.on_batch = None
         self.data_dir = Path(config.data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "thumbnails").mkdir(exist_ok=True)
@@ -113,6 +204,7 @@ class Worker:
                 with self.db.connect() as conn:
                     self._job_id = conn.execute("INSERT INTO jobs(library_id) VALUES (?)", (library_id,)).lastrowid
                 self._paused = self._cancelled = False
+                self._running_phase = "scanning"
                 self._errors = []
                 job = self.db.one("SELECT * FROM jobs WHERE id=?", (self._job_id,))
                 self._thread = threading.Thread(target=self._run, args=(action,), name=f"lfs-job-{self._job_id}", daemon=False)
@@ -122,26 +214,31 @@ class Worker:
                 self._release_guard()
                 raise
 
-    def _refine_track_edges(self, path, tracker, staged, min_quality: float, interval: float, duration: float) -> None:
+    def _refine_track_edges(self, path, tracker, staged, min_quality: float, interval: float, duration: float,
+                            settings=None) -> None:
         """Sampling every ``interval`` s places track edges up to that far from the truth. Probe
         1 s steps just outside each track's first/last sighting and keep faces that match the
         track's identity, so moments are accurate to ~1 s without decoding every frame."""
         if interval <= 1.0:
             return
         probes: dict[float, list] = {}
+        # One probe halfway to the neighbouring sample on each side: edges accurate to ~interval/4
+        # (about a second), at two seeks per track instead of 2 * (interval - 1). Each seek decodes
+        # from the previous keyframe (60-400 ms), so this is most of a video's scan time otherwise.
+        step = interval / 2.0
         for track in tracker.all_tracks():
-            for k in range(1, int(interval)):
-                for ts in (track.first_ts - k, track.history[-1] + k):
-                    if 0 <= ts <= (duration or ts):
-                        probes.setdefault(round(ts, 2), []).append(track)
-        # At most 2 * (interval - 1) extra detections per track.
+            for ts in (track.first_ts - step, track.history[-1] + step):
+                if 0 <= ts <= (duration or ts):
+                    probes.setdefault(round(ts, 2), []).append(track)
+        # At most 2 extra detections per track.
         from contextlib import closing
         with closing(media_io.frames_at(path, sorted(probes), self._checkpoint)) as frames:
             for ts, image in frames:
                 candidates = probes[ts]
                 if image is None:
                     continue
-                faces = [f for f in self.engine.detect(image) if float(f.get("quality", f["detection"])) >= min_quality]
+                faces = [f for f in self.engine.detect(image) if float(f.get("quality", f["detection"])) >= min_quality
+                         and video_face_reason(f, settings or {}) is None]
                 for track in candidates:
                     best = max(faces, key=lambda f: float(f["embedding"] @ track.emb), default=None)
                     if best is None or float(best["embedding"] @ track.emb) < 0.5:
@@ -150,11 +247,12 @@ class Worker:
                     offset, sha = self.store.append(best["embedding"])
                     staged.execute(
                         "INSERT INTO detections(bbox,timestamp,detection,embedding_offset,embedding_sha,jpeg,quality,track_id,"
-                        "landmarks) VALUES (?,?,?,?,?,?,?,?,?)",
+                        "landmarks,embedding_norm) VALUES (?,?,?,?,?,?,?,?,?,?)",
                         (json.dumps(best["bbox"]), ts, float(best["detection"]), offset, sha,
                          media_io.thumbnail_bytes(image, best["bbox"], 256),
                          float(best.get("quality", best["detection"])), track.id,
-                         json.dumps(best["landmarks"]) if best.get("landmarks") is not None else None))
+                         json.dumps(best["landmarks"]) if best.get("landmarks") is not None else None,
+                         best.get("embedding_norm")))
         # Caller commits probe rows and refinement completion together.
 
     def _video_progress(self, path, seconds: float, duration: float) -> None:
@@ -172,9 +270,15 @@ class Worker:
         allowed = {"status", "phase", "total", "processed", "faces", "people", "skipped", "failed", "current_file", "error", "extra"}
         if not fields.keys() <= allowed:
             raise ValueError("Invalid job progress fields")
-        with self.db.connect() as conn:
-            conn.execute("UPDATE jobs SET " + ",".join(f"{key}=?" for key in fields) + " WHERE id=?",
-                         (*fields.values(), self._job_id))
+        with self._condition:
+            if "phase" in fields and "status" not in fields and fields["phase"] != "cancelling":
+                self._running_phase = fields["phase"]
+                if self._paused:
+                    del fields["phase"]
+            if fields:
+                with self.db.connect() as conn:
+                    conn.execute("UPDATE jobs SET " + ",".join(f"{key}=?" for key in fields) + " WHERE id=?",
+                                 (*fields.values(), self._job_id))
 
     def _checkpoint(self):
         with self._condition:
@@ -183,21 +287,25 @@ class Worker:
             if self._cancelled or self._closing:
                 raise Cancelled("Job cancelled at a safe checkpoint")
 
-    def control(self, job_id, action):
+    def control(self, job_id, action, *, pause_phase="paused_by_user", expected_status=None, expected_phase=None):
         if action not in ("pause", "resume", "cancel"):
             raise ValueError("Action must be pause, resume, or cancel")
         with self._condition:
             job = self.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
             if job is None:
                 raise ValueError("Job does not exist")
-            if job_id != self._job_id or not self.busy or job["status"] in ("completed", "cancelled", "failed", "interrupted"):
+            if job_id != self._job_id or not self.busy or job["phase"] == "cancelling" or job["status"] not in ("queued", "running", "paused"):
+                return job
+            if expected_status is not None and job["status"] != expected_status:
+                return job
+            if expected_phase is not None and job["phase"] != expected_phase:
                 return job
             if action == "pause":
                 self._paused = True
-                self._update(status="paused")
+                self._update(status="paused", phase=pause_phase)
             elif action == "resume":
                 self._paused = False
-                self._update(status="running")
+                self._update(status="running", phase=self._running_phase)
             else:
                 self._cancelled, self._paused = True, False
                 self._update(phase="cancelling")
@@ -332,35 +440,39 @@ class Worker:
                     assumed = 0 if listed_all else manifest.execute(
                         "SELECT COUNT(*) FROM known k WHERE k.rel_dir IN (SELECT rel_dir FROM dirs WHERE listed=0)").fetchone()[0]
                     # Files that are back (were marked missing, or had a missing strike) and did not change: clear the mark, no re-index.
-                    back = [r[0] for r in manifest.execute(
-                        "SELECT k.id FROM files f JOIN known k ON k.rel_key=f.rel_key WHERE (k.missing=1 OR k.checks>0) AND k.ok=1 "
-                        "AND k.size=f.size AND k.mtime_ns=f.mtime_ns AND k.kind=f.kind AND k.path=f.path")]
+                    back_rows = manifest.execute(
+                        "SELECT k.id, k.missing FROM files f JOIN known k ON k.rel_key=f.rel_key WHERE (k.missing=1 OR k.checks>0) AND k.ok=1 "
+                        "AND k.size=f.size AND k.mtime_ns=f.mtime_ns AND k.kind=f.kind AND k.path=f.path").fetchall()
                     select = ("SELECT f.path, f.kind FROM files f LEFT JOIN known k ON k.rel_key=f.rel_key WHERE k.rel_key IS NULL OR k.ok=0 "
-                              "OR k.size!=f.size OR k.mtime_ns!=f.mtime_ns OR k.kind!=f.kind OR k.path!=f.path ORDER BY f.path")
+                              "OR k.size!=f.size OR k.mtime_ns!=f.mtime_ns OR k.kind!=f.kind OR k.path!=f.path "
+                              "ORDER BY CASE f.kind WHEN 'photo' THEN 0 ELSE 1 END, f.path")
                     if force:
-                        select = "SELECT path, kind FROM files ORDER BY path"
+                        select = "SELECT path, kind FROM files ORDER BY CASE kind WHEN 'photo' THEN 0 ELSE 1 END, path"
                     elif retry_failed:
-                        select = "SELECT f.path, f.kind FROM files f JOIN known k ON k.rel_key=f.rel_key WHERE k.ok=0 ORDER BY f.path"
+                        select = "SELECT f.path, f.kind FROM files f JOIN known k ON k.rel_key=f.rel_key WHERE k.ok=0 ORDER BY CASE f.kind WHEN 'photo' THEN 0 ELSE 1 END, f.path"
+                    # All photos first, then videos: photos are quick, so faces and people appear early.
                     work = manifest.execute(select).fetchall()
                     grand_total = total + assumed
                     progress = {"processed": grand_total - len(work), "faces": 0, "skipped": grand_total - len(work), "failed": 0}
                     extra["discovered"] = grand_total
                     self._update(phase="indexing", total=grand_total, extra=json.dumps(extra), **progress)
-                    if back:
+                    if back_rows:
                         with self.db.connect() as conn:
-                            conn.executemany("UPDATE media SET missing=0, missing_checks=0 WHERE id=?", [(i,) for i in back])
+                            conn.executemany("UPDATE media SET missing=0, missing_checks=0 WHERE id=?", [(r[0],) for r in back_rows])
+                            self._refresh_restored_people(conn, [r[0] for r in back_rows if r[1]])
+                    grouped_at, grouped_faces = time.perf_counter() - (GROUP_EVERY - GROUP_FIRST), 0
                     prefetch = Prefetcher(work, concurrency=int(options.get("concurrency", 4) or 4)) if network and work else None
-                    loop_started = time.perf_counter()
+                    sizes = dict(manifest.execute("SELECT path, size FROM files").fetchall())
+                    eta = ScanEta(work, sizes)
                     try:
                         for index, (path, kind) in enumerate(work):
                             self._checkpoint()
                             extra["current_folder"] = os.path.dirname(path)
                             if prefetch is not None:
-                                done = index + 1
-                                elapsed = time.perf_counter() - loop_started
                                 extra["mb_per_s"] = round(prefetch.rate(), 2)
-                                extra["eta_seconds"] = round(elapsed / done * (len(work) - done)) if done else None
+                            extra.update(eta.estimate())
                             self._update(current_file=path, extra=json.dumps(extra))
+                            file_started = time.perf_counter()
                             try:
                                 failure = prefetch.wait(index) if prefetch is not None else None
                                 if failure is not None:
@@ -373,8 +485,10 @@ class Worker:
                             except Cancelled:
                                 raise
                             except Exception as exc:
-                                if isinstance(exc, OSError) and not probe(str(root))[0]:
-                                    raise LibraryOffline("The library folder stopped answering during the scan") from exc
+                                if isinstance(exc, OSError):
+                                    online, reason = probe(str(root))
+                                    if not online:
+                                        raise LibraryOffline(f"The library went offline during the scan ({reason})") from exc
                                 self.cluster.invalidate()
                                 progress["failed"] += 1
                                 message = f"{path}: {type(exc).__name__}: {exc}"
@@ -383,7 +497,15 @@ class Worker:
                                     self._errors.append(message)
                                 suffix = f"\n{progress['failed'] - 20} additional failures; see individual media errors." if progress["failed"] > 20 else ""
                                 self._update(error="\n".join(self._errors) + suffix)
+                            eta.done(path, kind, time.perf_counter() - file_started)
                             progress["processed"] += 1
+                            if (self.on_batch is not None and progress["faces"] > grouped_faces
+                                    and time.perf_counter() - grouped_at >= GROUP_EVERY):
+                                grouped_at, grouped_faces = time.perf_counter(), progress["faces"]
+                                try:
+                                    self.on_batch()
+                                except Exception:
+                                    pass
                             self._update(**progress, people=self.db.one("SELECT COUNT(*) n FROM people WHERE face_count>0")["n"])
                     finally:
                         if prefetch is not None:
@@ -426,6 +548,46 @@ class Worker:
                 "VALUES (?,?,?,?,0,0,'failed',?,?,?) ON CONFLICT(path) DO UPDATE SET status='failed',error=excluded.error",
                 (library_id, str(path), Path(path).name, kind, message, *rel))
 
+    def _refresh_restored_people(self, conn, media_ids) -> None:
+        """Recompute visible face_count for people linked to media returning from missing=1."""
+        if not media_ids:
+            return
+        affected = set()
+        for media_id in media_ids:
+            affected.update(
+                r[0]
+                for r in conn.execute(
+                    "SELECT DISTINCT person_id FROM faces WHERE media_id=? AND person_id IS NOT NULL",
+                    (media_id,),
+                )
+            )
+        if affected:
+            self.cluster.refresh(conn, affected)
+
+    def _adopt_moved(self, library, path, kind, info, rel_path, rel_key) -> bool:
+        """A file that was already indexed somewhere else and is now here (moved to another folder,
+        drive or library) keeps its faces and people: same size and SHA-256, and its old place is gone."""
+        candidates = self.db.all(
+            "SELECT id, path, content_hash, missing FROM media WHERE size=? AND kind=? AND deleted_at IS NULL "
+            "AND status='indexed' AND content_hash IS NOT NULL AND path!=?", (info.st_size, kind, str(path)))
+        # A copy whose original is still in place is a real duplicate, not a move.
+        candidates = [c for c in candidates if not os.path.exists(c["path"])]
+        if not candidates:
+            return False
+        digest = dup_mod.content_hash(path)
+        match = next((c for c in candidates if c["content_hash"] == digest), None)
+        if match is None:
+            return False
+        with self.db.connect() as conn:
+            conn.execute("UPDATE OR IGNORE media SET library_id=?, path=?, name=?, rel_path=?, rel_key=?, mtime_ns=?, "
+                         "missing=0, missing_checks=0 WHERE id=?",
+                         (library["id"], str(path), path.name, rel_path, rel_key, info.st_mtime_ns, match["id"]))
+            if match["missing"]:
+                self._refresh_restored_people(conn, [match["id"]])
+        import logging
+        logging.getLogger(__name__).info("Kept index of moved file: media %s now at %s", match["id"], path)
+        return True
+
     def _index_file(self, library, root, path, kind, settings, force, retry_failed):
         if authorized_root(library["path"], self.config.roots) != root:
             raise ValueError("Registered library target changed during scanning")
@@ -449,8 +611,39 @@ class Worker:
         before = path.stat()
         if not stat.S_ISREG(before.st_mode):
             raise ValueError("Media is not a regular file")
+        if previous is None and not force and self._adopt_moved(library, path, kind, before, rel_path, rel_key):
+            return "skipped", 0
         unchanged = previous and (previous["size"], previous["mtime_ns"], previous["kind"]) == (before.st_size, before.st_mtime_ns, kind)
-        if unchanged and not force and previous["status"] == "indexed" and not previous["missing"]:
+        if unchanged and not force and previous["status"] == "indexed":
+            if previous["missing"] or previous["missing_checks"]:
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE media SET missing=0, missing_checks=0, rel_path=?, rel_key=? WHERE id=?",
+                        (rel_path, rel_key, previous["id"]),
+                    )
+                    if previous["missing"]:
+                        self._refresh_restored_people(conn, [previous["id"]])
+            return "skipped", 0
+        if (
+            previous
+            and not force
+            and previous["status"] == "indexed"
+            and previous["size"] == before.st_size
+            and previous["kind"] == kind
+            and previous["content_hash"]
+            and dup_mod.content_hash(path) == previous["content_hash"]
+        ):
+            with self.db.connect() as conn:
+                conn.execute(
+                    "UPDATE media SET mtime_ns=?, missing=0, missing_checks=0, rel_path=?, rel_key=? WHERE id=?",
+                    (before.st_mtime_ns, rel_path, rel_key, previous["id"]),
+                )
+                if previous["missing"]:
+                    self._refresh_restored_people(conn, [previous["id"]])
+            import logging
+            logging.getLogger(__name__).info(
+                "Kept index of unchanged file with updated timestamp: media %s (%s)", previous["id"], path
+            )
             return "skipped", 0
         with self.db.connect() as conn:
             state = "stale" if previous and previous["indexed_at"] else "pending"
@@ -461,7 +654,8 @@ class Worker:
             media_id = conn.execute("SELECT id FROM media WHERE path=?", (str(path),)).fetchone()[0]
             conn.execute("UPDATE media SET rel_path=?, rel_key=?, missing_checks=0 WHERE id=?", (rel_path, rel_key, media_id))
         from contextlib import ExitStack
-        from .video.checkpoint import VideoCheckpoint, source_fingerprint, InvalidCheckpoint, put
+
+        from .video.checkpoint import InvalidCheckpoint, VideoCheckpoint, put, source_fingerprint
         with ExitStack() as stack:
             cache = None
             if kind == 'video':
@@ -504,7 +698,9 @@ class Worker:
             return outcome
 
     def _stage(self, path, kind, settings, staged):
-        from .video.checkpoint import get, put, InvalidCheckpoint
+        from .video.checkpoint import InvalidCheckpoint, get, put
+        if "embedding_norm" not in {r[1] for r in staged.execute("PRAGMA table_info(detections)")}:
+            staged.execute("ALTER TABLE detections ADD COLUMN embedding_norm REAL")
         if kind == 'video':
             staged.execute('CREATE TABLE IF NOT EXISTS checkpoint(key TEXT PRIMARY KEY,value BLOB)')
             ready=get(staged,'ready')
@@ -528,9 +724,25 @@ class Worker:
         adaptive = bool(settings.get("adaptive_video", True))
         photo = None
         capture = metadata_mod.extract(path, kind)
+        photo_scale = 1.0
+        full_size = None
         if kind == "photo":
             metadata = {}
-            photo = media_io.load_image(path)  # decoded once (RAW: embedded preview), reused below
+            # Large JPEGs are decoded at a reduced size straight from the compressed data (2-3x faster
+            # than a full decode, still >= PHOTO_INDEX_SIDE px, far more than detection and
+            # recognition use). Face boxes are scaled back so everything stays in full-size pixels.
+            if Path(path).suffix.lower() in (".jpg", ".jpeg"):
+                try:
+                    from .imaging import dimensions
+                    full_size = dimensions(path)
+                except Exception:
+                    full_size = None
+            if full_size and full_size[0] and max(full_size) > PHOTO_INDEX_SIDE * 1.5:
+                photo = media_io.load_image(path, max_side=PHOTO_INDEX_SIDE)
+                if photo.shape[1] and photo.shape[1] < full_size[0]:
+                    photo_scale = full_size[0] / photo.shape[1]
+            else:
+                photo = media_io.load_image(path)  # decoded once (RAW: embedded preview), reused below
             frames = iter([(None, photo)])
             metadata["duration"] = None
             # Formats a browser cannot display get their viewer preview cached at index time.
@@ -559,6 +771,17 @@ class Worker:
             media_jpeg=bytes(thumbnail[0]) if thumbnail else None
         tracker = FaceTracker(max_gap=max(6.0, float(settings["video_interval"]) * 3))
         duration = float(metadata.get("duration") or 0)
+        # Videos: read the file for its content hash while frames are being analysed (it reads the
+        # whole file, seconds for a large video), and take the near-duplicate hash from frames already
+        # decoded instead of four extra seeks.
+        hash_job = None
+        if kind == "video":
+            from concurrent.futures import ThreadPoolExecutor
+            hasher = ThreadPoolExecutor(max_workers=1, thread_name_prefix="content-hash")
+            hash_job = hasher.submit(dup_mod.content_hash, path)
+            hasher.shutdown(wait=False)
+        phash_targets = [0.05 * duration, 0.35 * duration, 0.65 * duration, 0.9 * duration] if duration > 0 else []
+        phash_best: dict[int, tuple[float, str]] = {}
         previous_frame, cached_detections, cached_records, cached_crops = None, None, None, None
         if kind=='video':
             # Reconstruct tracking from existing embeddings, without inference or decoding.
@@ -594,7 +817,18 @@ class Worker:
                     self.on_video_progress(path, float(timestamp), duration)
                 if media_jpeg is None:
                     metadata["height"], metadata["width"] = image.shape[:2]
+                    if photo_scale != 1.0 and full_size:
+                        metadata["width"], metadata["height"] = int(full_size[0]), int(full_size[1])
                     media_jpeg = media_io.thumbnail_bytes(image)
+                if timestamp is not None and phash_targets:
+                    for k, target in enumerate(phash_targets):
+                        distance = abs(float(timestamp) - target)
+                        if distance <= max(2.0, float(settings["video_interval"])) and \
+                                distance < phash_best.get(k, (float("inf"), ""))[0]:
+                            try:
+                                phash_best[k] = (distance, dup_mod.image_phash(image))
+                            except Exception:
+                                pass
                 # Only exact decoded-pixel equality permits reuse. Keep every
                 # timestamp for tracking; never infer equality from a small preview.
                 signature = (image.shape, hashlib.sha256(memoryview(image)).digest()) if kind == "video" else None
@@ -612,6 +846,12 @@ class Worker:
                     if quality < min_quality:
                         duplicates += 1
                         continue
+                    if kind == "video":
+                        reason = video_face_reason(face, settings)
+                        if reason is not None:
+                            skipped = profile.setdefault("skipped_faces", {})
+                            skipped[reason] = skipped.get(reason, 0) + 1
+                            continue
                     kept.append({**face, "quality": quality})
                 # ByteTrack-style association across sampled frames (see backend/video/tracker.py).
                 track_ids = tracker.update(float(timestamp), kept) if timestamp is not None else [None] * len(kept)
@@ -622,13 +862,18 @@ class Worker:
                 crops = cached_crops if repeated else [media_io.thumbnail_bytes(image, face["bbox"], 256) for face in kept]
                 profile['thumbnail_seconds']+=time.perf_counter()-started
                 previous_frame, cached_detections, cached_records, cached_crops = signature, detections, records, crops
+                if photo_scale != 1.0:
+                    kept = [{**face, "bbox": [float(v) * photo_scale for v in face["bbox"]],
+                             "landmarks": ([[float(x) * photo_scale, float(y) * photo_scale] for x, y in face["landmarks"]]
+                                           if face.get("landmarks") is not None else None)} for face in kept]
                 for face, track_id, (offset, sha), jpeg in zip(kept, track_ids, records, crops):
                     staged.execute(
                         "INSERT INTO detections(bbox,timestamp,detection,embedding_offset,embedding_sha,jpeg,quality,track_id,"
-                        "landmarks) VALUES (?,?,?,?,?,?,?,?,?)",
+                        "landmarks,embedding_norm) VALUES (?,?,?,?,?,?,?,?,?,?)",
                         (json.dumps(face["bbox"]), timestamp, float(face["detection"]),
                          offset, sha, jpeg, face["quality"], track_id,
-                         json.dumps(face["landmarks"]) if face.get("landmarks") is not None else None),
+                         json.dumps(face["landmarks"]) if face.get("landmarks") is not None else None,
+                         face.get("embedding_norm")),
                     )
                 if kind=='video':
                     put(staged,'sampler',sampler);put(staged,'duplicates',duplicates);put(staged,'profile',profile)
@@ -642,7 +887,7 @@ class Worker:
                 frames.close()
         if kind == "video" and tracker.all_tracks() and not get(staged,'refinement_complete',False):
             started=time.perf_counter()
-            self._refine_track_edges(path, tracker, staged, min_quality, float(settings["video_interval"]), duration)
+            self._refine_track_edges(path, tracker, staged, min_quality, float(settings["video_interval"]), duration, settings)
             profile['refinement_seconds']=time.perf_counter()-started
             put(staged,'refinement_complete',True);staged.commit()
         if media_jpeg is None:
@@ -651,13 +896,16 @@ class Worker:
         # --- exact + perceptual hashes ---
         started=time.perf_counter()
         try:
-            metadata["content_hash"] = dup_mod.content_hash(path)
+            metadata["content_hash"] = hash_job.result() if hash_job is not None else dup_mod.content_hash(path)
         except Exception:
             metadata["content_hash"] = None
 
         try:
             if kind == "photo":
                 metadata["phash"] = dup_mod.image_phash(photo)
+            elif len(phash_best) == len(phash_targets) == 4 and all(
+                    phash_best[k][0] <= max(2.0, float(settings["video_interval"])) for k in range(4)):
+                metadata["phash"] = "".join(phash_best[k][1] for k in range(4))
             else:
                 metadata["phash"] = dup_mod.video_phash(
                     path,
@@ -684,6 +932,7 @@ class Worker:
 
     def _publish(self, media_id, staged, metadata, jpeg, duplicates, settings):
         thumbnail_dir = self.data_dir / "thumbnails"
+        face_crops: dict[int, Path] = {}
         with self.db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             media = conn.execute("SELECT * FROM media WHERE id=?", (media_id,)).fetchone()
@@ -738,12 +987,19 @@ class Worker:
                         (*values, media_id),
                     ).lastrowid
                 staged.execute("UPDATE detections SET face_id=? WHERE id=?", (face_id, detection["id"]))
-                conn.execute("UPDATE faces SET thumbnail=? WHERE id=?", (str(thumbnail_dir / f"face-{face_id}.jpg"), face_id))
+                norm = detection["embedding_norm"] if "embedding_norm" in detection.keys() else None
+                if norm is not None:
+                    conn.execute("INSERT INTO face_signal(face_id, norm, model) VALUES (?,?,?) ON CONFLICT(face_id) "
+                                 "DO UPDATE SET norm=excluded.norm, model=excluded.model",
+                                 (face_id, float(norm), self.engine.recognizer_file))
+                crop = new_face_crop(self.data_dir, face_id)
+                face_crops[face_id] = crop
+                conn.execute("UPDATE faces SET thumbnail=? WHERE id=?", (str(crop), face_id))
             conn.execute("DELETE FROM faces WHERE id IN (SELECT id FROM prior WHERE reused=0 AND manual=0 "
                          "AND review_state='unreviewed' AND deleted_at IS NULL AND has_rejections=0 "
                          "AND TRIM(COALESCE(person_name,''))='')")
             self.cluster.refresh(conn, affected)
-            auto_confirm = bool(settings.get("auto_confirm", True))
+            auto_confirm = bool(settings.get("auto_confirm", False))
             auto_confirm_threshold = float(
                 settings.get("auto_confirm_threshold")
                 or settings.get("review_threshold")
@@ -769,6 +1025,7 @@ class Worker:
                 if tid not in track_leaders:
                     track_leaders[tid] = detection["face_id"]
             assigned_tracks = {}
+            track_sums = {}
             video_identities = {}
 
             def remember_identity(pid, vector, quality):
@@ -782,12 +1039,18 @@ class Worker:
                     references.sort(key=lambda item: -item[1])
                     del references[3:]
 
+            # People are not guessed here, one face at a time against centres that shift with every
+            # face added (that let groups drift and swallow other people). New faces are stored without
+            # a person and placed after the scan, all together (backend/reidentify.py). Faces kept from
+            # an earlier index of this file keep their person. "assign_during_scan" restores the old
+            # behaviour for testing only.
+            assign_now = bool(settings.get("assign_during_scan", False))
             # Publish a complete track, best face first, before matching the next
             # segment. Later segments can then use all its accepted evidence.
-            for detection in staged.execute(
+            for detection in (staged.execute(
                 "SELECT * FROM detections ORDER BY COALESCE(track_id,id), "
                 "CASE WHEN track_id IS NOT NULL THEN quality ELSE 0 END DESC,id"
-            ):
+            ) if assign_now else ()):
                 self._cancel_only()
                 face = conn.execute("SELECT * FROM faces WHERE id=?", (detection["face_id"],)).fetchone()
                 if face["person_id"] is not None or face["deleted_at"] is not None or face["review_state"] == "rejected":
@@ -809,8 +1072,14 @@ class Worker:
                     leader_id = track_leaders[tid]
                     leader_face = conn.execute("SELECT * FROM faces WHERE id=?", (leader_id,)).fetchone()
                     leader_vector = self.store.read(leader_face["embedding_offset"], leader_face["embedding_sha"])
-                    track_similarity = float(member_vector @ leader_vector)
-                    if track_similarity < float(settings["matching_threshold"]):
+                    # One frame of one person can look unlike the leader (expression, blur, turn);
+                    # the running mean of the members accepted so far is far steadier. A tracker
+                    # switch to someone else still scores near 0 against both.
+                    track_sum = track_sums.setdefault(tid, leader_vector.astype(np.float64).copy())
+                    track_mean = track_sum / max(np.linalg.norm(track_sum), 1e-9)
+                    track_similarity = max(float(member_vector @ leader_vector), float(member_vector @ track_mean))
+                    track_floor = max(TRACK_FLOOR_MIN, float(settings["matching_threshold"]) - TRACK_FLOOR_SLACK)
+                    if track_similarity < track_floor:
                         # Tracking can switch identities; retain this member for review.
                         pid, similarity = None, None
                     elif similarity is not None:
@@ -827,7 +1096,7 @@ class Worker:
                         if conflict:
                             pid, similarity = None, None
                     if pid is not None and similarity is not None and self.cluster._match_model is not None:
-                        from .match_learning import probability, PROBABILITY_FLOOR
+                        from .match_learning import PROBABILITY_FLOOR, probability
                         if probability(self.cluster._match_model, similarity, quality, face['detection']) < PROBABILITY_FLOOR:
                             pid = None
                     state = _review_state(similarity, quality) if pid is not None else "unreviewed"
@@ -838,6 +1107,7 @@ class Worker:
                     if pid is not None:
                         affected.add(pid)
                         self.cluster.observe_track_member(pid, member_vector, quality, float(face['detection']))
+                        track_sums[tid] += member_vector
                         remember_identity(pid, member_vector, quality)
                     continue
                 leader_id = track_leaders.get(tid, face["id"]) if tid is not None else face["id"]
@@ -889,7 +1159,7 @@ class Worker:
             media_io.write_thumbnail(self.data_dir / "previews" / f"media-{media_id}.jpg", metadata["_preview"])
         for detection in staged.execute("SELECT face_id,jpeg FROM detections ORDER BY id"):
             self._checkpoint()
-            media_io.write_thumbnail(thumbnail_dir / f"face-{detection['face_id']}.jpg", detection["jpeg"])
+            media_io.write_thumbnail(face_crops[detection["face_id"]], detection["jpeg"])
         with self.db.connect() as conn:
             conn.execute("UPDATE media SET status='indexed',error=NULL WHERE id=?", (media_id,))
         return "indexed", count

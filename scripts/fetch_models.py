@@ -17,7 +17,8 @@ Models (all Apache-2.0):
   smolvlm2-500m             optional local VLM (~375 MB)       HuggingFaceTB/SmolVLM2-500M-Video-Instruct
                             (only with --only smolvlm2-500m; enable it in Settings afterwards)
 
-buffalo_l (face detection/recognition) is NOT fetched here: its weights are
+Face models are NOT fetched here: put retinaface_r50.onnx (detection) and your face recognition ONNX
+in LFS_MODEL_DIR/buffalo_l. InsightFace buffalo_l recognition weights are
 licensed for non-commercial research only; install them yourself into
 LFS_MODEL_DIR/buffalo_l if that licence fits your use.
 
@@ -95,6 +96,7 @@ MODELS = {
     },
 }
 DEFAULT = ("siglip2-base-patch16-224", "dinov2-small")
+PIN_FILE = Path(__file__).with_name("model_sources.json")
 
 
 def sha256(path: Path) -> str:
@@ -120,6 +122,8 @@ def download(url: str, target: Path) -> None:
                     if total:
                         sys.stdout.write(f"\r    {target.name}: {done * 100 // total:3d}% of {total / 1e6:.0f} MB")
                         sys.stdout.flush()
+            if not done or (total and done != total):
+                raise OSError(f"Incomplete download for {target.name}: received {done} bytes")
             os.replace(tmp, target)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
@@ -127,22 +131,57 @@ def download(url: str, target: Path) -> None:
     sys.stdout.write("\n")
 
 
-def fetch(name: str, model_dir: Path, precision: str, revision: str, force: bool) -> None:
+def fetch(name: str, model_dir: Path, precision: str, revision: str | None, force: bool) -> None:
     spec = MODELS[name]
+    pins = json.loads(PIN_FILE.read_text())[name]
+    pinned_revision = pins["revision"]
+    if (pins["repo"] != spec["repo"] or len(pinned_revision) != 40
+            or any(c not in "0123456789abcdef" for c in pinned_revision)):
+        raise ValueError(f"Invalid reviewed source pin for {name}")
+    if revision is not None and revision != pinned_revision:
+        raise ValueError(f"{name} requires the reviewed revision {pinned_revision}")
+
     dest = model_dir / name
-    print(f"==> {name} ({spec['license']}) from {spec['repo']} [{precision}] -> {dest}")
-    manifest = {"name": name, "repo": spec["repo"], "revision": revision, "precision": precision,
+    manifest_path = dest / "MANIFEST.json"
+    try:
+        previous = json.loads(manifest_path.read_text())
+    except (FileNotFoundError, ValueError):
+        previous = {}
+    manifest = {"name": name, "repo": spec["repo"], "revision": pinned_revision, "precision": precision,
                 "license": spec["license"], "files": {}}
+    metadata_matches = isinstance(previous, dict) and all(previous.get(key) == manifest[key]
+                                                           for key in ("name", "repo", "revision", "precision"))
+    needed = []
     for local, remote in spec["files"].items():
-        remote_path = remote[precision] if isinstance(remote, dict) else remote
+        source = remote[precision] if isinstance(remote, dict) else remote
+        expected = pins["files"][source]
         target = dest / local
+        manifest["files"][local] = {"source": source, **expected}
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError(f"Expected a regular model file at {target.name}")
         if target.is_file() and not force:
-            print(f"    {local}: present, skipping (use --force to re-download)")
-        else:
-            download(HF.format(repo=spec["repo"], revision=revision, path=remote_path), target)
-        manifest["files"][local] = {"source": remote_path, "sha256": sha256(target), "bytes": target.stat().st_size}
-    (dest / "MANIFEST.json").write_text(json.dumps(manifest, indent=2))
-    print(f"    wrote {dest / 'MANIFEST.json'}")
+            if metadata_matches and target.stat().st_size == expected["bytes"] and sha256(target) == expected["sha256"]:
+                print(f"    {local}: verified")
+                continue
+            raise ValueError(f"{name}/{local} differs from the reviewed file or manifest. Use --force to replace it.")
+        needed.append((local, source, expected))
+
+    print(f"==> {name} ({spec['license']}) from {spec['repo']} [{precision}] -> {dest}")
+    if dest.is_symlink():
+        raise ValueError("Use a regular directory for the model installation")
+    with tempfile.TemporaryDirectory(prefix=".model-stage-", dir=model_dir) as staging:
+        stage = Path(staging)
+        for local, source, expected in needed:
+            artifact = stage / local
+            download(HF.format(repo=spec["repo"], revision=pinned_revision, path=source), artifact)
+            if artifact.stat().st_size != expected["bytes"] or sha256(artifact) != expected["sha256"]:
+                raise ValueError(f"{name}/{local} did not match its reviewed digest")
+        (stage / "MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        dest.mkdir(exist_ok=True)
+        for local, _, _ in needed:
+            os.replace(stage / local, dest / local)
+        os.replace(stage / "MANIFEST.json", manifest_path)
+    print(f"    wrote {manifest_path}")
 
 
 def main(argv=None) -> int:
@@ -151,7 +190,7 @@ def main(argv=None) -> int:
     parser.add_argument("--only", action="append", choices=sorted(MODELS), help="fetch only this model (repeatable)")
     parser.add_argument("--precision", choices=("int8", "fp16", "fp32"), default="int8",
                         help="int8 (default, smallest, CPU-friendly), fp16 (CUDA/CoreML), fp32")
-    parser.add_argument("--revision", default="main", help="Hugging Face revision / commit to pin")
+    parser.add_argument("--revision", help="require this exact reviewed commit for the selected model")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args(argv)
@@ -164,13 +203,17 @@ def main(argv=None) -> int:
     free = shutil.disk_usage(model_dir).free
     if free < 2_000_000_000:
         print(f"warning: only {free / 1e9:.1f} GB free in {model_dir}")
-    for name in args.only or DEFAULT:
-        fetch(name, model_dir, args.precision, args.revision, args.force)
-    if "siglip2-base-patch16-224" in (args.only or DEFAULT):
-        # Offline post-step: derive the zero-shot aesthetic head from the text encoder.
-        import subprocess
-        subprocess.run([sys.executable, str(Path(__file__).with_name("build_aesthetic_head.py")),
-                        "--model-dir", str(model_dir)], check=False)
+    selected = args.only or DEFAULT
+    for name in selected:
+        try:
+            fetch(name, model_dir, args.precision, args.revision, args.force)
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"Could not install {name}: {exc}", file=sys.stderr)
+            return 1
+    if "siglip2-base-patch16-224" in selected:
+        head = model_dir / "siglip2-base-patch16-224" / "aesthetic_head.json"
+        if not head.is_file():
+            print("Aesthetic scoring needs a separate aesthetic_head.json. Other quality signals remain available.")
     print("Done. Restart Face Hunger; Settings > Models shows the provider in use.")
     return 0
 

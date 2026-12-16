@@ -301,16 +301,161 @@ def _ffmpeg_frames(path, interval, checkpoint=None, resume_state=None):
             pass
 
 
-def video_frames(path, interval=3.0, checkpoint=None, adaptive=True, resume_state=None):
-    """Decode sequentially to EOF, yielding (seconds, BGR) at interval spacing.
+def _video_duration(path, *, timeout=30) -> float:
+    import json
+    import subprocess
+    probe = _ffprobe_bin()
+    if not probe:
+        return 0.0
+    try:
+        out = subprocess.run([probe, "-v", "quiet", "-print_format", "json", "-show_format", str(path)],
+                             capture_output=True, timeout=timeout).stdout
+        value = float(json.loads(out or b"{}").get("format", {}).get("duration") or 0)
+        return value if math.isfinite(value) and value > 0 else 0.0
+    except Exception:
+        return 0.0
 
-    Tries OpenCV first (multiple backends). Falls back to ffmpeg for codecs
-    OpenCV cannot open (old WMV/AVI/MPG, odd Takeout exports).
+
+def _keyframe_frames(path, interval, checkpoint=None, resume_state=None):
+    """Sample a video from its keyframes only: (seconds, BGR) about every ``interval`` seconds.
+
+    Decoding every frame to keep one every few seconds is what made video scans slow (190 ms to
+    1.3 s per sample on 1080p/4K); a keyframe decodes on its own in ~5 ms. Encoders place keyframes
+    every 0.5-2.5 s in practically every camera and web video, so samples stay about ``interval``
+    apart. Where keyframes are further apart than twice the interval, the missing moments are read
+    by seeking, so no stretch of the video goes unsampled. Frames come in time order at full size.
+    Raises ValueError when ffmpeg cannot do this, so the caller falls back to full decoding.
+    """
+    import re
+    import subprocess
+    import threading
+
+    ffmpeg = _ffmpeg_bin()
+    if not ffmpeg:
+        raise ValueError("ffmpeg not found")
+    start = float((resume_state or {}).get("next_sample", 0) or 0)
+    duration = _video_duration(path)
+    spacing = interval * 0.9
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-loglevel", "info",
+           "-skip_frame", "nokey"]
+    if start:
+        cmd += ["-ss", f"{start:.3f}"]
+    cmd += ["-i", str(path), "-map", "0:v:0", "-an", "-sn",
+            "-vf", f"select='isnan(prev_selected_t)+gte(t-prev_selected_t\\,{spacing:.3f})',showinfo",
+            "-fps_mode", "vfr", "-f", "rawvideo", "-pix_fmt", "bgr24", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    infos: list = []
+    ready = threading.Condition()
+    finished = [False]
+    pattern = re.compile(rb"Parsed_showinfo.*?pts_time:\s*([-0-9.e]+).*?\bs:(\d+)x(\d+)")
+
+    def read_info():
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            found = pattern.search(line)
+            if found:
+                with ready:
+                    infos.append((float(found.group(1)), int(found.group(2)), int(found.group(3))))
+                    ready.notify()
+        with ready:
+            finished[0] = True
+            ready.notify()
+
+    reader = threading.Thread(target=read_info, daemon=True)
+    reader.start()
+    last = start - interval if start else None
+    produced = 0
+
+    def fill(until):
+        """Seek for the moments between the last sample and ``until`` that keyframes did not cover."""
+        nonlocal last
+        if last is None:
+            if until <= 2 * interval:
+                return
+            last = -interval
+        moment = last + interval
+        while moment < until - interval * 0.5:
+            if checkpoint:
+                checkpoint()
+            try:
+                image = frame_at(path, moment, prefer_ffmpeg=True)
+            except ValueError:
+                image = None
+            if image is not None:
+                if resume_state is not None:
+                    resume_state.update(next_sample=moment + interval, backend="keyframes")
+                yield moment, image
+            last = moment
+            moment += interval
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            if checkpoint:
+                checkpoint()
+            with ready:
+                while produced >= len(infos) and not finished[0]:
+                    ready.wait(timeout=1.0)
+                    if checkpoint:
+                        checkpoint()
+                if produced >= len(infos):
+                    break
+                stamp, width, height = infos[produced]
+            size = width * height * 3
+            data = proc.stdout.read(size)
+            if len(data) < size:
+                break
+            produced += 1
+            stamp = max(0.0, start + stamp)
+            if last is not None and stamp <= last:
+                continue
+            if last is None or stamp - last > 2 * interval:
+                yield from fill(stamp)
+            frame = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3).copy()
+            if resume_state is not None:
+                resume_state.update(next_sample=stamp + spacing, backend="keyframes")
+            last = stamp
+            yield stamp, frame
+        if produced == 0 and not start:
+            raise ValueError("No keyframes decoded")
+        if duration and last is not None and duration - last > 2 * interval:
+            yield from fill(duration)
+    finally:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def video_frames(path, interval=3.0, checkpoint=None, adaptive=True, resume_state=None):
+    """Yield (seconds, BGR) about every ``interval`` seconds, in time order.
+
+    Keyframes first (fast, see _keyframe_frames). If that is not possible for this file, decode
+    sequentially to EOF: OpenCV first (multiple backends), ffmpeg for codecs OpenCV cannot open
+    (old WMV/AVI/MPG, odd Takeout exports). ``adaptive`` (sample more often during motion) applies
+    to the sequential path only; keyframes already cluster at scene changes.
     """
     import cv2
 
     if not math.isfinite(interval) or interval <= 0:
         raise ValueError("Video sampling interval must be positive and finite")
+
+    if (resume_state or {}).get("backend") in (None, "keyframes") and os.environ.get("LFS_KEYFRAME_SAMPLING", "1") != "0":
+        yielded = False
+        try:
+            for item in _keyframe_frames(path, interval, checkpoint, resume_state):
+                yielded = True
+                yield item
+            return
+        except ValueError:
+            if yielded:
+                return          # partial output already used; keep what was sampled
+            if resume_state is not None:
+                resume_state.pop("backend", None)
 
     try:
         capture = _capture(path)
@@ -396,8 +541,6 @@ def frame_at(path, seconds, *, prefer_ffmpeg: bool = False):
 
     _silence_cv2_logs()
     suffix = _Path(path).suffix.lower()
-    if suffix in _SKIP_VIDEO_SUFFIXES:
-        raise ValueError(f"Unsupported or unreliable video container: {suffix}")
 
     seconds = float(seconds)
     if not math.isfinite(seconds) or seconds < 0:
@@ -430,7 +573,11 @@ def frame_at(path, seconds, *, prefer_ffmpeg: bool = False):
         try:
             return _via_ffmpeg()
         except Exception:
+            if suffix in _SKIP_VIDEO_SUFFIXES:
+                raise
             pass
+    if suffix in _SKIP_VIDEO_SUFFIXES:
+        raise ValueError(f"Unsupported or unreliable video container: {suffix}")
 
     try:
         capture = _capture(path)
@@ -450,6 +597,96 @@ def frame_at(path, seconds, *, prefer_ffmpeg: bool = False):
         return np.ascontiguousarray(image)
     finally:
         capture.release()
+
+
+def video_cover_score(image):
+    """Score the useful part of a frame, discounting blank screens, borders and logos."""
+    import cv2
+
+    height, width = image.shape[:2]
+    top, left = height // 10, width // 10
+    center = image[top:height - top, left:width - left]
+    gray = cv2.cvtColor(cv2.resize(center, (96, 96), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    low, high = np.percentile(gray, (8, 92))
+    usable = np.mean((gray > 16) & (gray < 245))
+    if high < 24 or high - low < 12 or usable < .16:
+        return 0.0
+
+    detail = np.mean(np.minimum(np.abs(cv2.Laplacian(gray, cv2.CV_32F)), 24))
+    return float(usable * (min(high - low, 145) / 145 + detail / 12))
+
+
+def video_preview_frame(path, seconds, ffmpeg, *, max_side=640, timeout=1.5):
+    """Read one small, oriented JPEG from the video stream, excluding attached cover art."""
+    import subprocess
+
+    import cv2
+
+    try:
+        if ffmpeg:
+            proc = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "2",
+                 "-ss", f"{seconds:.3f}", "-i", str(path), "-map", "0:V:0", "-frames:v", "1",
+                 "-filter_threads", "1", "-vf",
+                 f"scale='min({max_side},iw)':'min({max_side},ih)':force_original_aspect_ratio=decrease",
+                 "-threads", "1", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1"],
+                capture_output=True, timeout=timeout,
+            )
+            if proc.returncode or not proc.stdout:
+                return None, 0.0
+            jpeg = proc.stdout
+            image = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        else:
+            image = frame_at(path, seconds)
+            jpeg = None
+        if image is not None and image.size:
+            score = video_cover_score(image)
+            if score > 0:
+                return jpeg or thumbnail_bytes(image, max_size=max_side), score
+    except (OSError, ValueError, subprocess.TimeoutExpired, cv2.error):
+        pass
+    return None, 0.0
+
+
+def video_cover_jpeg(path, duration, face_timestamp=None, scene_timestamp=None):
+    """Find a representative frame with a bounded number of inexpensive seeks."""
+    import time
+
+    duration = float(duration or 0) or _video_duration(path, timeout=1.5)
+    known_duration = math.isfinite(duration) and duration > 0
+    if known_duration:
+        times = [duration * part for part in (.20, .42, .65, .82)]
+    else:
+        times = [1.0, 6.0, 20.0, 45.0]
+    if scene_timestamp is not None and math.isfinite(scene_timestamp) and scene_timestamp > 0:
+        if not known_duration or scene_timestamp < duration:
+            times[1] = scene_timestamp
+    if face_timestamp is not None and math.isfinite(face_timestamp) and face_timestamp >= 0:
+        if not known_duration or face_timestamp < duration:
+            times.insert(0, face_timestamp)
+    extras = [duration * part for part in (.06, .33, .54, .73, .94)] if known_duration else [.25, 3.0, 10.0]
+
+    ffmpeg = _ffmpeg_bin()
+    deadline = time.monotonic() + 5
+    best_score, best_jpeg = 0.0, None
+    visited = set()
+    for index, timestamp in enumerate([*times, *extras, 0.0]):
+        stamp = round(timestamp, 3)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if index >= len(times) and best_jpeg is not None:
+            break
+        if stamp in visited:
+            continue
+        visited.add(stamp)
+        jpeg, score = video_preview_frame(path, stamp, ffmpeg, timeout=min(remaining, 1.5))
+        if timestamp == face_timestamp:
+            score *= 1.25
+        if score > best_score:
+            best_score = score
+            best_jpeg = jpeg
+    return best_jpeg
 
 
 def frames_at(path, timestamps, checkpoint=None):

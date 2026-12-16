@@ -115,12 +115,6 @@
       outline: 2px solid Highlight;
       outline-offset: -3px;
     }
-    .face-box {
-      border-color: Highlight;
-    }
-    .face-box.active {
-      border-color: SelectedItemText;
-    }
     .badge {
       border-color: currentColor;
     }

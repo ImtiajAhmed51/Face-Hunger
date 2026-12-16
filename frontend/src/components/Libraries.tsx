@@ -1,3 +1,4 @@
+import { LibraryHeading } from "./LibraryHeading";
 import { Button } from "@/components/primitives/button";
 import { useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
@@ -134,8 +135,8 @@ function LibraryCard({ library, reload }: { library: Library; reload: () => void
           reload();
         }} />
       <FolderChooser open={relink && !report} onClose={() => setRelink(false)} title={t("lib.relinkTitle", { name: library.name })} confirmLabel={t("lib.relinkCheck")}
-        onChoose={async (folders: ChosenFolder[]) => { setReport(await mutate<RelinkReport>(`/libraries/${library.id}/relink`, { path: folders[0].path })); setRelink(true); }} />
-      <Dialog open={relink && !!report} onClose={() => { setRelink(false); setReport(null); }} title={t("lib.relinkTitle", { name: library.name })} busy={action.busy}>
+        onChoose={async (folders: ChosenFolder[]) => { setReport(await mutate<RelinkReport>(`/libraries/${library.id}/relink`, { path: folders[0].path })); }} />
+      <Dialog open={!!report} onClose={() => { setRelink(false); setReport(null); }} title={t("lib.relinkTitle", { name: library.name })} busy={action.busy}>
         <div className="dialog-body">
           {report && (
             <>
@@ -169,12 +170,14 @@ function LibrarySettingsDialog({ open, onClose, library, reload }: { open: boole
   const action = useAction();
   const s = library.settings ?? { scan_videos: true, poll_minutes: 15, concurrency: 4, pause_on_battery: true };
   const [name, setName] = useState(library.name);
+  const [path, setPath] = useState(library.path);
+  const [pickingPath, setPickingPath] = useState(false);
   const [videos, setVideos] = useState(s.scan_videos);
   const [poll, setPoll] = useState(String(s.poll_minutes));
   const [readers, setReaders] = useState(String(s.concurrency));
   const [battery, setBattery] = useState(s.pause_on_battery);
   const [ignored, setIgnored] = useState(library.ignored);
-  useEffect(() => { if (open) { setName(library.name); setVideos(s.scan_videos); setPoll(String(s.poll_minutes)); setReaders(String(s.concurrency)); setBattery(s.pause_on_battery); setIgnored(library.ignored); } },
+  useEffect(() => { if (open) { setName(library.name); setPath(library.path); setVideos(s.scan_videos); setPoll(String(s.poll_minutes)); setReaders(String(s.concurrency)); setBattery(s.pause_on_battery); setIgnored(library.ignored); } },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [open]);
   return (
@@ -182,12 +185,23 @@ function LibrarySettingsDialog({ open, onClose, library, reload }: { open: boole
       <form onSubmit={(event) => {
         event.preventDefault();
         void action.run(async () => {
+          const nextPath = path.trim();
+          if (nextPath && nextPath !== library.path) {
+            await mutate(`/libraries/${library.id}/relink`, { path: nextPath, apply: true });
+          }
           await mutate(`/libraries/${library.id}`, { name, scan_videos: videos, poll_minutes: Number(poll) || 15, concurrency: Number(readers) || 4, pause_on_battery: battery, ignored }, "PATCH");
-          reload(); onClose();
+          reload(); refreshData(); onClose();
         }, t("lib.saved"), false);
       }}>
         <div className="dialog-body library-settings">
           <label className="field">{t("lib.name")}<input value={name} onChange={(e) => setName(e.target.value)} maxLength={120} required /></label>
+          <div className="field">
+            <label htmlFor={`lib-path-${library.id}`}>{t("lib.path")}</label>
+            <div className="settings-actions-row">
+              <input id={`lib-path-${library.id}`} value={path} onChange={(e) => setPath(e.target.value)} required />
+              <Button type="button" className="button small" disabled={action.busy} onClick={() => setPickingPath(true)}>{t("lib.changeFolder")}</Button>
+            </div>
+          </div>
           <label className="check-label"><input type="checkbox" checked={videos} onChange={(e) => setVideos(e.target.checked)} />{t("lib.scanVideos")}</label>
           {library.kind === "network" && (
             <>
@@ -207,15 +221,17 @@ function LibrarySettingsDialog({ open, onClose, library, reload }: { open: boole
         </div>
         <div className="dialog-footer">
           <Button type="button" className="button" disabled={action.busy} onClick={onClose}>{t("common.cancel")}</Button>
-          <Button className="button primary" disabled={action.busy}>{t("lib.save")}</Button>
+          <Button type="submit" className="button primary" disabled={action.busy}>{t("lib.save")}</Button>
         </div>
       </form>
+      <FolderChooser open={pickingPath} onClose={() => setPickingPath(false)} startPath={path} title={t("lib.changeFolderTitle", { name: library.name })}
+        confirmLabel={t("lib.changeFolder")} onChoose={async (folders) => { if (folders[0]) setPath(folders[0].path); }} />
     </Dialog>
   );
 }
 
 /** Every library with where it lives, whether it is reachable, and what can be done with it. */
-export function Libraries() {
+export function Libraries({ standalone = false }: { standalone?: boolean }) {
   const t = useT();
   const resource = useResource<{ items: Library[] }>("/libraries");
   const action = useAction();
@@ -233,13 +249,25 @@ export function Libraries() {
     resource.reload();
     refreshData();
   };
+  const refreshStatus = () => void action.run(async () => {
+    await mutate("/libraries/refresh");
+    resource.reload();
+    refreshData();
+  }, t("lib.refreshed"), false);
+  const refreshButton = <Button className="button small" disabled={action.busy} onClick={refreshStatus}>{t("lib.refresh")}</Button>;
+  const addButton = <ChooseFolderButton className="button primary small" label={t("lib.add")} multiple onChoose={(folders) => action.run(() => add(folders), t("lib.added"), false).then(() => undefined)} />;
+  const headerActions = <div className="inline-actions">{refreshButton}{addButton}</div>;
   return (
-    <section className="settings-section" id="libraries" aria-labelledby="libraries-heading">
-      <div className="section-heading">
-        <div><p className="eyebrow">{t("lib.eyebrow")}</p><h2 id="libraries-heading">{t("lib.title")}</h2></div>
-        <ChooseFolderButton className="button primary small" label={t("lib.add")} multiple onChoose={(folders) => action.run(() => add(folders), t("lib.added"), false).then(() => undefined)} />
-      </div>
-      <p className="muted">{t("lib.description")}</p>
+    <section className="settings-section" id="libraries" aria-label={t("lib.title")}>
+      {standalone ? (
+        <LibraryHeading title={t("lib.title")} description={t("lib.pageDescription")} actions={headerActions} />
+      ) : <>
+        <div className="section-heading">
+          <div><p className="eyebrow">{t("lib.eyebrow")}</p><h2 tabIndex={-1} id="libraries-heading">{t("lib.title")}</h2></div>
+          {headerActions}
+        </div>
+        <p className="muted">{t("lib.description")}</p>
+      </>}
       <ErrorNotice error={resource.error || action.error} retry={resource.reload} />
       {resource.loading && !resource.data ? <Loading label={t("common.loading")} /> : resource.data?.items.length ? (
         <div className="libraries-list">{resource.data.items.map((library) => <LibraryCard library={library} key={library.id} reload={resource.reload} />)}</div>

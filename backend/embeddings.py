@@ -24,12 +24,13 @@ def normalize(vector):
 
 
 class EmbeddingStore:
-    def __init__(self, path):
+    def __init__(self, path, *, read_only: bool = False):
         self.path = Path(path).resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not read_only:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         with _locks_guard:
             self._lock = _locks.setdefault(str(self.path), threading.RLock())
-        self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+        self._fd = os.open(self.path, os.O_RDONLY if read_only else os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
 
     def append(self, vector):
         return self.append_many([vector])[0]
@@ -77,6 +78,38 @@ class EmbeddingStore:
         if not np.isfinite(value).all() or not np.isclose(np.linalg.norm(value), 1.0, atol=1e-4):
             raise ValueError(f"Embedding at {offset} is not a finite unit 512D vector")
         return value
+
+    def read_many(self, offsets, shas):
+        """Read many embeddings at once, with the same checks as :meth:`read` (alignment, checksum,
+        finite unit vector). Returns ``(vectors, ok)``: an (n, 512) float32 array and a boolean mask;
+        rows that fail a check are zero and ``ok`` is False for them. About 5x faster than calling
+        ``read`` in a loop (one batched norm check instead of thousands of small numpy calls)."""
+        n = len(offsets)
+        out = np.zeros((n, DIMENSION), dtype=np.float32)
+        ok = np.zeros(n, dtype=bool)
+        if not n:
+            return out, ok
+        buffer = bytearray(n * VECTOR_BYTES)
+        view = memoryview(buffer)
+        with self._lock:
+            for i, (offset, sha) in enumerate(zip(offsets, shas)):
+                if isinstance(offset, bool) or not isinstance(offset, (int, np.integer)) or offset < 0 \
+                        or offset % VECTOR_BYTES or not isinstance(sha, str):
+                    continue
+                data = os.pread(self._fd, VECTOR_BYTES, int(offset)) if hasattr(os, "pread") else None
+                if data is None:
+                    os.lseek(self._fd, int(offset), os.SEEK_SET)
+                    data = os.read(self._fd, VECTOR_BYTES)
+                if len(data) != VECTOR_BYTES or hashlib.sha256(data).hexdigest() != sha:
+                    continue
+                view[i * VECTOR_BYTES:(i + 1) * VECTOR_BYTES] = data
+                ok[i] = True
+        values = np.frombuffer(bytes(buffer), dtype="<f4").reshape(n, DIMENSION).astype(np.float32)
+        finite = np.isfinite(values).all(axis=1)
+        norms = np.linalg.norm(np.where(finite[:, None], values, 0), axis=1)
+        ok &= finite & np.isclose(norms, 1.0, atol=1e-4)
+        out[ok] = values[ok]
+        return out, ok
 
     def close(self):
         with self._lock:

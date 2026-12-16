@@ -4,12 +4,13 @@
 @import "tailwindcss/utilities.css" layer(utilities);
 @source "./";
 @custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+@custom-variant keyboard-focus (&:focus-visible:not(:where([data-pointer-focus] *)));
 @theme inline {
   --color-background: var(--paper);
   --color-foreground: var(--ink);
   --color-primary: var(--teal);
   --color-primary-foreground: var(--on-accent);
-  --color-destructive-foreground: var(--ink);
+  --color-destructive-foreground: var(--on-accent);
   --color-secondary: var(--soft);
   --color-secondary-foreground: var(--ink);
   --color-accent-foreground: var(--ink);

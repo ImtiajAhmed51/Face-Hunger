@@ -14,6 +14,7 @@ from ..deps import services, worker
 from ..jobs.manager import job_row
 from ..netlib import LibraryOffline
 from ..schemas import IndexBody, JobBody
+from ..services.libraries import on_battery
 from ..services.presenters import _job_row, _require_csrf
 
 router = APIRouter()
@@ -48,7 +49,18 @@ def pause_job(job_id: int, request: Request):
 def resume_job(job_id: int, request: Request):
     _require_csrf(request)
     try:
+        svc = services()
+        job = svc.jobs.get(job_id)
+        if job and job["status"] == "paused" and job["library_id"] is not None:
+            library = svc.db.one("SELECT * FROM libraries WHERE id=?", (job["library_id"],))
+            if library and svc.libraries.options(library).get("pause_on_battery") and on_battery():
+                raise HTTPException(409, "This library pauses scans on battery. Connect the charger or turn off Pause on battery in Library settings.")
+            if library and library["paused"] and job["phase"] == "paused_in_library":
+                svc.libraries.update(library["id"], paused=False)
+                return _job_row(svc.jobs.get(job_id))
         return _job_row(worker.control(job_id, "resume"))
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -64,19 +76,19 @@ def cancel_job(job_id: int, request: Request):
 
 @router.post("/api/index/reconcile")
 def start_reconcile(request: Request):
+    """Turned off. Global DBSCAN reconciliation merged people at the matching threshold, chained
+    look-alikes together and wrote no audit record, so its merges could not be reviewed or undone.
+    Person clean-up (groups, split, merge-matches) replaces it with audited, undoable steps."""
     _require_csrf(request)
-    try:
-        job = worker.reconcile()
-        return _job_row(job)
-    except Exception as exc:
-        raise HTTPException(400, str(exc)) from exc
+    raise HTTPException(410, "Reconcile is turned off: it merged people without a record. "
+                             "Use Check this person on a person's page instead.")
 
 
 # ---------------------------------------------------------------------------
 # Generic job queue (priority, pause/resume/cancel, SSE)
 # ---------------------------------------------------------------------------
 
-ENQUEUEABLE = {"embed_backfill"}
+ENQUEUEABLE = {"embed_backfill", "find_people"}
 
 
 @router.get("/api/jobs")

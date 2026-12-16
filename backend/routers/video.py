@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from ..deps import db, services
 from ..schemas import MomentSearchBody
 from ..services.presenters import _require_csrf
+from ..services.thumbnails import usable_legacy_video_cover
 
 router = APIRouter()
 
@@ -28,11 +28,12 @@ def video_detail(media_id: int):
 
 
 @router.get("/api/keyframes/{keyframe_id}/image")
-def keyframe_image(keyframe_id: int):
+def keyframe_image(keyframe_id: int, skim: bool = False):
     path = services().video.keyframe_path(keyframe_id)
-    if not path.is_file():
+    if not path.is_file() or (skim and not usable_legacy_video_cover(path)):
         raise HTTPException(404, "Keyframe not found")
-    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+    # no-cache: ids restart after a fresh scan, so the same URL can mean another picture; revalidate (cheap 304).
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-cache"})
 
 
 @router.post("/api/search/moments")

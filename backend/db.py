@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS media (
  content_hash TEXT, phash TEXT,
  deleted_at TEXT, indexed_at TEXT
 );
+CREATE TABLE IF NOT EXISTS person_folder_moves (
+ media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+ src TEXT NOT NULL, dst TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, origin TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS people (
  id INTEGER PRIMARY KEY, name TEXT, centroid BLOB, face_count INTEGER NOT NULL DEFAULT 0,
  representative_face_id INTEGER, variance REAL NOT NULL DEFAULT 0,
@@ -46,6 +50,15 @@ CREATE TABLE IF NOT EXISTS separate_people (
  person_a INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
  person_b INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
  PRIMARY KEY(person_a, person_b), CHECK(person_a < person_b)
+);
+CREATE TABLE IF NOT EXISTS face_confidence (
+ face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE,
+ person_id INTEGER NOT NULL, similarity REAL NOT NULL, runner_up REAL,
+ confident INTEGER NOT NULL, computed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS face_signal (
+ face_id INTEGER PRIMARY KEY REFERENCES faces(id) ON DELETE CASCADE,
+ norm REAL NOT NULL, model TEXT
 );
 CREATE TABLE IF NOT EXISTS rejections (
  face_id INTEGER NOT NULL REFERENCES faces(id) ON DELETE CASCADE,
@@ -76,18 +89,15 @@ CREATE INDEX IF NOT EXISTS media_kind_date ON media(kind, deleted_at, captured_a
 CREATE INDEX IF NOT EXISTS faces_person_media ON faces(person_id, deleted_at, media_id);
 CREATE INDEX IF NOT EXISTS faces_media ON faces(media_id, deleted_at);
 CREATE INDEX IF NOT EXISTS faces_review ON faces(review_state, deleted_at, similarity);
-CREATE INDEX IF NOT EXISTS faces_review_queue ON faces(review_state, deleted_at, media_id, person_id, quality DESC);
-CREATE INDEX IF NOT EXISTS faces_person_rep ON faces(person_id, deleted_at, review_state, quality DESC, detection DESC);
 CREATE INDEX IF NOT EXISTS media_status ON media(status, missing);
 CREATE INDEX IF NOT EXISTS media_missing_deleted ON media(missing, deleted_at);
 CREATE INDEX IF NOT EXISTS faces_embedding ON faces(embedding_offset);
 CREATE INDEX IF NOT EXISTS hard_negatives_person ON hard_negatives(person_id);
 -- faces_track index is created in _migrate after track_id column is ensured
-PRAGMA user_version=2;
 """
 
 DEFAULTS = {
-    "matching_threshold": 0.48,
+    "matching_threshold": 0.35,
     "review_threshold": 0.62,
     "detection_size": 640,
     "video_interval": 3.0,
@@ -97,13 +107,28 @@ DEFAULTS = {
     "adaptive_video": True,
     # Drop weak detections earlier so they never hit the review queue.
     "min_face_quality": 0.35,
-    # When true, high-confidence matches skip the review queue.
-    # Merge People that are the same individual automatically after every scan.
-    "auto_identity": True,
+    # Suggestions at least this alike to their person, and this far ahead of the next closest
+    # person, are confident: left out of review (they stay suggestions, never confirmations).
+    "review_confidence_threshold": 0.60,
+    "review_confidence_margin": 0.0,
+    # Confident suggestions (at least review_confidence_threshold, and closest to their own person) are
+    # confirmed automatically (manual=0: reversible, never used as references or covers).
+    "review_auto_confirm": True,
+    # Videos only: faces from blurred / shaky moments, tiny faces, faces turned away and unclear
+    # detections are not kept (see worker.video_face_reason). Photos are unaffected.
+    "video_min_sharpness": 45.0,
+    "video_min_face_px": 48,
+    "video_min_pose": 0.2,
+    "video_min_detection": 0.85,
+    # People are worked out after each scan from all faces together (backend/reidentify.py), with
+    # matches as suggestions. The older shortcuts stay off: auto_identity merged people on its own
+    # and auto_confirm turned machine guesses into confirmations; both let one person's group swallow
+    # others. matching_threshold applies to matching against faces you confirmed.
+    "auto_identity": False,
     "auto_identity_level": "balanced",   # conservative | balanced | aggressive
-    "auto_confirm": True,
+    "auto_confirm": False,
     # Auto-confirm at this cosine similarity (can be lower than review_threshold).
-    # Default 0.52 sits between matching (0.48) and review (0.62).
+    # Only used when auto_confirm is turned on.
     "auto_confirm_threshold": 0.52,
     # DINOv2 media near-duplicate cosine similarity (0–1). Higher = stricter.
     "dino_similarity_threshold": 0.92,
@@ -113,6 +138,30 @@ DEFAULTS = {
 }
 
 
+
+def _worker_lock_held(data_dir: Path) -> bool:
+    """True when another process holds this data directory's scan lock (a scan is running)."""
+    import os
+    lock = Path(data_dir) / ".worker.lock"
+    if not lock.exists():
+        return False
+    try:
+        fd = os.open(lock, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        if os.name == "nt":
+            return False
+        import fcntl
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
 class Database:
     def __init__(self, path: Path):
         self.path = path
@@ -120,15 +169,21 @@ class Database:
         path.parent.mkdir(parents=True, exist_ok=True)
         had_data = path.is_file() and path.stat().st_size > 0
         with self.connect() as conn:
+            if had_data:
+                migrations.backup_before_upgrade(conn, path)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(SCHEMA)
             self._migrate(conn)
-            self.applied_migrations = migrations.run(conn, path, had_data)
+            self.applied_migrations = migrations.run(conn)
             for key, value in DEFAULTS.items():
                 conn.execute("INSERT OR IGNORE INTO settings VALUES (?,?)", (key, json.dumps(value)))
-            conn.execute("UPDATE jobs SET status='interrupted', phase='interrupted', "
-                         "error='Application stopped. Start a scan to resume unchanged-file recovery.' "
-                         "WHERE status IN ('running','paused','queued') AND kind='index'")
+            # A scan left "running" by a stopped app is interrupted, but only when no live process is
+            # scanning this data directory: opening the database from a second process (a tool, a test)
+            # must not relabel a scan that is still running.
+            if not _worker_lock_held(path.parent):
+                conn.execute("UPDATE jobs SET status='interrupted', phase='interrupted', "
+                             "error='Application stopped. Start a scan to resume unchanged-file recovery.' "
+                             "WHERE status IN ('running','paused','queued') AND kind='index'")
             # Queue-managed jobs are resumable; the JobManager requeues them on start.
 
     def _migrate(self, conn):
@@ -253,4 +308,4 @@ class Database:
         return rows[0] if rows else None
 
     def settings(self):
-        return {r["key"]: json.loads(r["value"]) for r in self.all("SELECT * FROM settings WHERE key NOT IN ('map_tiles_enabled', 'map_pmtiles_path', 'diagnostics_enabled', 'app_lock', 'admin_face_lock', 'local_match_model', 'local_match_training')")}
+        return {r["key"]: json.loads(r["value"]) for r in self.all("SELECT * FROM settings WHERE key NOT IN ('map_tiles_enabled', 'map_pmtiles_path', 'diagnostics_enabled', 'app_lock', 'admin_face_lock', 'local_match_model', 'local_match_training', 'lan_pin_hash', 'lan_session_secret', 'lan_guest_enabled', 'lan_auth_epoch')")}

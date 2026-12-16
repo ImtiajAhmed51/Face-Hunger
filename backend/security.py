@@ -10,11 +10,23 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from typing import Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+GUEST_READ_PATH = re.compile(
+    r"/api/(?:dashboard|timeline|map|memories|media|media/lqip|people|events|albums|collections"
+    r"|(?:albums|events)/[0-9]+|collections/[0-9]+/items"
+    r"|people/[0-9]+(?:/faces|/timeline|/moments)?|faces/[0-9]+/thumbnail|keyframes/[0-9]+/image"
+    r"|media/[0-9]+(?:/thumbnail|/preview|/file|/video|/edits|/quality|/conversion-status|/hover-preview|/storyboard(?:/[0-9]+)?)?)"
+)
 DEV_ORIGINS = {"127.0.0.1:5173", "localhost:5173"}
+MEDIA_CACHE_PATH = re.compile(r"/api/(?:media|faces)/[0-9]+/thumbnail")
+VIEWER_MEDIA = re.compile(r"/api/media/([0-9]+)(?:/.*)?")
+VIEWER_FACE = re.compile(r"/api/faces/([0-9]+)/thumbnail")
+VIEWER_KEYFRAME = re.compile(r"/api/keyframes/([0-9]+)/image")
+SENSITIVE_DOWNLOAD_PATH = re.compile(r"/api/(?:backup(?:/.*)?|packages(?:/.*)?|media/[0-9]+/(?:original|share-file))")
 APP_CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
            "media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; "
            "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'")
@@ -64,11 +76,20 @@ class SecurityMiddleware:
         host = headers.get(b"host", "")
         if not host_allowed(host, self.hosts):
             return await self._reject(send, 400, "This host name is not allowed. Add it to LFS_ALLOWED_HOSTS to use it.")
+        from .routers.auth import _is_loopback
+
+        client = scope.get("client")
+        client_ip = client[0] if client else ""
+        if not _is_loopback(client_ip) and scope.get("scheme") != "https":
+            return await self._reject(send, 403, "Network access requires HTTPS")
         method, path = scope.get("method", "GET"), scope.get("path", "")
         origin = headers.get(b"origin")
         if method not in SAFE_METHODS and origin and origin != "null":
-            netloc = urlsplit(origin).netloc.lower()
-            if netloc != host.lower() and netloc not in DEV_ORIGINS:
+            origin_url = urlsplit(origin)
+            netloc = origin_url.netloc.lower()
+            if (netloc != host.lower() or origin_url.scheme != scope.get("scheme")) and not (
+                _is_loopback(client_ip) and origin_url.scheme == "http" and netloc in DEV_ORIGINS
+            ):
                 return await self._reject(send, 403, "Cross-origin requests are not allowed")
         elif method not in SAFE_METHODS and origin == "null":
             return await self._reject(send, 403, "Cross-origin requests are not allowed")
@@ -76,9 +97,46 @@ class SecurityMiddleware:
         if method not in SAFE_METHODS and path.startswith("/api/") and headers.get(b"x-lfs-request") != "1":
             return await self._reject(send, 403, "Missing X-LFS-Request header")
 
+        # LAN PIN lock & Read-Only Guest Mode enforcement for /api/* routes.
+        if path.startswith("/api/"):
+            from .routers.auth import PUBLIC_AUTH_PATHS, SAFE_GUEST_POSTS, resolve_request_role
+
+            if path not in PUBLIC_AUTH_PATHS:
+                role = resolve_request_role(client_ip, headers.get(b"cookie", ""), self.services.db)
+                if role is None:
+                    return await self._reject(send, 401, "LAN PIN required", {"pin_required": True})
+                if role == "guest" and not (
+                    (method in {"GET", "HEAD"} and GUEST_READ_PATH.fullmatch(path))
+                    or (method == "POST" and path in SAFE_GUEST_POSTS)
+                ):
+                    return await self._reject(send, 403, "This action requires the library owner", {"guest_read_only": True})
+                if role == "guest":
+                    scope.setdefault("state", {})["read_only_viewer"] = True
+                    if path == "/api/media" or path.endswith("/faces"):
+                        flags = parse_qs(scope.get("query_string", b"").decode("latin-1")).get("deleted", [])
+                        if any(flag.lower() not in {"0", "false", "off", "no", "n", "f"} for flag in flags):
+                            return await self._reject(send, 403, "Deleted media is available to the library owner")
+                    match = VIEWER_MEDIA.fullmatch(path)
+                    if match and self.services.db.one("SELECT 1 FROM media WHERE id=? AND deleted_at IS NOT NULL", (match[1],)):
+                        return await self._reject(send, 404, "Media not found")
+                    face = VIEWER_FACE.fullmatch(path)
+                    if face and self.services.db.one("""SELECT 1 FROM faces f JOIN media m ON m.id=f.media_id
+                                                       WHERE f.id=? AND (f.deleted_at IS NOT NULL OR m.deleted_at IS NOT NULL)""", (face[1],)):
+                        return await self._reject(send, 404, "Face not found")
+                    keyframe = VIEWER_KEYFRAME.fullmatch(path)
+                    if keyframe and self.services.db.one("""SELECT 1 FROM video_keyframes k JOIN media m ON m.id=k.media_id
+                                                           WHERE k.id=? AND m.deleted_at IS NOT NULL""", (keyframe[1],)):
+                        return await self._reject(send, 404, "Frame not found")
+
         async def send_hardened(message):
             if message["type"] == "http.response.start":
                 current = list(message.get("headers") or [])
+                if SENSITIVE_DOWNLOAD_PATH.fullmatch(path):
+                    current = [(k, v) for k, v in current if k.lower() != b"cache-control"]
+                    current.append((b"cache-control", b"private, no-store"))
+                elif MEDIA_CACHE_PATH.fullmatch(path) and message["status"] in {200, 206, 304}:
+                    if not any(k.lower() == b"cache-control" for k, _ in current):
+                        current.append((b"cache-control", b"private, no-cache"))
                 names = {k.lower() for k, _ in current}
                 current += [(k, v) for k, v in HEADERS if k not in names]
                 content_type = next((v for k, v in current if k.lower() == b"content-type"), b"")

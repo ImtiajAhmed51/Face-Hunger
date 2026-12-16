@@ -1,266 +1,268 @@
-# Face Hunger (local-face-search)
+# Face Hunger (`local-face-search`)
 
-**Private, on-device face search and clustering** for your photo and video libraries.  
-Your original files never leave the machine. The app only builds a local index (faces, embeddings, people).
+**Private, on-device photo and video organizer, face recognition engine, and hybrid media search** — designed with a cohesive **Google Photos × Apple Liquid Glass** interface.
 
----
+All face detection, recognition, clustering, OCR, visual similarity, and search run **locally on your computer** (with Apple Silicon CoreML acceleration and CPU fallback). No media leaves your machine unless you explicitly enable **Private LAN** HTTPS sharing with authorized devices.
 
-## What is in this project
-
-| Area | Description |
-|------|-------------|
-| **Backend** | FastAPI + SQLite + InsightFace (buffalo_l) + OpenCV |
-| **Frontend** | React + TypeScript + Vite |
-| **Privacy** | Local-only; no cloud upload of your media |
-
-### App tabs / pages
-
-| Tab | What it does |
-|-----|----------------|
-| **Overview** | Dashboard: counts, recent people/media, scan progress |
-| **People** | All person clusters — sort by faces/photos/videos/name |
-| **Clusters** | Visual mosaic of each person with sample face tiles + zoom |
-| **Photos** | Chronological, virtualized photo/video timeline with date scrubber |
-| **Media browser** | Filter, sort, select and organize media in mosaic or grid |
-| **Albums / Favorites** | Manual albums, saved search collections, favorite media |
-| **Recently added** | Media ordered by its indexing timestamp |
-| **Videos** | Video gallery with hover preview |
-| **No faces** | Media where no face was detected |
-| **Search** | Search by people / text filters |
-| **Review** | Confirm or reject uncertain matches (keys: `Y` / `N` / `D` / `V`) |
-| **Cleanup** | Duplicate suggestions, deleted faces, maintenance |
-| **Settings** | Libraries, matching/review thresholds, detection size, theme |
-
-### Features
-
-**Library & indexing**
-- Add local folders as libraries and scan photos/videos
-- Face detection, embeddings, incremental clustering
-- Soft-delete and permanent purge of originals (with confirmation)
-- Move a person's media to another folder and remove them from the index
-
-**People**
-- Sort: most faces / photos / videos / name
-- Rename, merge, export
-- **Skip identification** — soft-remove that person's faces from the active index (files stay on disk); restore later
-- Filter list: *To identify* / *Skipped only* / *Everyone*
-- Bulk select + skip / resume
-
-**Gallery (Media browser / Videos / No faces)**
-- **Mosaic** collage layout (mixed tile sizes) or classic **Grid**
-- Sort: newest, size largest/smallest, name
-- File size badge + resolution on cards
-- **Hide people** — exclude media that contains selected persons
-- Multi-select: Shift+click range, paint-drag on checkboxes
-- Selection persists across pages
-- Permanent delete of originals (type `DELETE` to confirm)
-- Video: hover for muted in-card preview
-
-**Review**
-- Fast Yes/No (optimistic UI)
-- Assign to someone else, soft-delete face
-
-**Settings**
-- Matching threshold, review threshold, auto-tune from reviews
-- Detection size, video sampling interval
-- Theme (system / light / dark)
+- **Mac-first local privacy:** Runs on loopback (`127.0.0.1`) by default. Files stay in place while scanning.
+- **Private LAN & Guest access:** Optional passphrase-protected LAN mode over HTTPS with read-only guest links.
+- **Non-destructive by default:** Importing, scanning, and soft-deleting preserve original files on disk. Explicit disk moves (Organize / Person folders) include confirmation dialogs and undo/recovery manifests (`.face-hunger-recovery-*`). Always maintain an independent backup before modifying storage.
 
 ---
 
-## Project layout
+## Highlights & UI Architecture
 
-```
-local-face-search/
+- **Google Photos × Apple Liquid Glass Design System:**
+  - Dual **Crystal Light** and **Obsidian Dark** themes plus automatic System theme tracking, with full WCAG contrast parity and `prefers-reduced-transparency` / `forced-colors` fallbacks.
+  - Floating frosted pill top search bar (`⌘/Ctrl + K` Spotlight-style **Command Palette**), collapsible **Sidebar**, mobile floating **Bottom Navigation** + swipeable **Navigation Drawer**, and a floating pill **Selection Bar** (`Esc` to clear).
+- **Immersive Media Viewer (`PhotoViewer`):**
+  - Full-screen swipeable lightbox for photos and videos with gesture navigation, video moments/scrubbing, **Info / EXIF Drawer** (camera, date source, detected faces, location), **Subject Lift** portrait overlays & person shortcuts, non-destructive **Photo Edits**, and undoable delete confirmations.
+- **Resilient Local AI Engine:**
+  - RetinaFace (`retinaface_r50.onnx`) face detection + ArcFace/Glint (`glintr100.onnx` / `w600k_r50.onnx`) 512-D embeddings on **Apple CoreML** (`CoreMLExecutionProvider`) with automatic **CPU** fallback and detached-terminal (`Errno 5 / EIO`) stdio protection for background runs.
+  - Optional **SigLIP 2** semantic text search, **DINOv2** visual duplicate clustering, Apple Vision OCR / person-outline extraction on macOS, and **APFS-friendly gradual restore** (content-hash matching avoids redundant AI rescans).
+
+---
+
+## What Is Inside This App (Pages & Features)
+
+### Core Library
+| View | Route | What it does |
+|------|-------|--------------|
+| **Photos** | `/#/photos` | Chronological, virtualized day-grouped photo/video timeline with interactive year scrubber, All / Photos / Videos / Recently added filter pills, and multi-select batch toolbar. |
+| **Search** | `/#/search` | Hybrid natural-language + structured filters (people, excluded people, media kind, favorites, date ranges, saved searches, and smart query pills). |
+| **People** | `/#/people` | Recognized people & face clusters; sort by faces/photos/videos/name, rename, merge, skip/resume identification, and filter *To identify* / *Skipped only* / *Everyone*. |
+| **Person Profile** | `/#/people/:id` | Dedicated profile gallery, representative face selection, timeline, and relationship insights. |
+| **Together / Connections / Clusters** | `/#/together`, `/#/connections`, `/#/clusters` | Co-appearance filtering, interactive force-directed relationship graph (**PeopleGraph**), and multi-tile visual cluster explorer. |
+| **Albums & Collections** | `/#/albums`, `/#/albums/:id`, `/#/collections/:id` | Manual albums, AI prompt album generator, **Favorites**, and **Smart collections** (auto-updating saved searches with confirmation + Undo removal). |
+| **Overview & Media Browser** | `/#/overview`, `/#/browse`, `/#/favorites`, `/#/no-faces`, `/#/deleted` | Library summary cards, mosaic/grid browser with aspect preservation, hide-people filters, soft-deleted vault with recovery/purge guards. |
+| **Events & Places** | `/#/events`, `/#/map` | Auto-grouped trips & occasions (`Events`) and offline vector world/Bangladesh basemap (`PlacesMap`) with geotagged pin clustering. |
+
+### Organize, Triage & Maintenance
+| View | Route | What it does |
+|------|-------|--------------|
+| **Face Review** | `/#/review` | High-speed match triage workbench (`Y` Yes / `N` No / `D` Delete / `V` View shortcuts), assign to another person, and confidence tuning. |
+| **Name People / Unknown / Check** | `/#/name-people`, `/#/unknown-people`, `/#/check-people` | Dedicated workflows to label unnamed clusters, inspect unknown faces, and audit uncertain matches. |
+| **Duplicates & Cleanup** | `/#/duplicates`, `/#/cleanup` | Exact file-hash duplicates + DINOv2 near-duplicate groups and a 6-tab cleanup workspace (blurry, screenshots, converted originals, rejected faces, etc.). |
+| **Storage Manager** | `/#/storage` | Google Photos-inspired storage breakdown across categories with direct review actions. |
+| **Person Folders** | `/#/person-folders` | Organize originals on disk into per-person folders with sample collage previews, search/sort, and reversible **Undo folder moves** history. |
+| **Face Dataset** | `/#/dataset` | Export curated `112 × 112` five-point ArcFace-aligned face crops and `manifest.csv` snapshots for downstream model evaluation/training. |
+
+### Operations, Guest Access & Settings
+| View | Route | What it does |
+|------|-------|--------------|
+| **Health & Activity** | `/#/health` | System liveness, database integrity, encrypted/verified library backup export & restore, and paginated full **Activity** audit log with one-click Undo. |
+| **Settings** | `/#/settings` | Compact 5-section settings hub: libraries/indexing & SMB shares, matching/review thresholds & auto-tune, detection/video sampling, Private LAN/Guest access, and theme. |
+| **Guest Mode** | `/#/viewer` (`ViewerLibrary`) | Passphrase/token-gated read-only gallery view for shared browsing on private LAN with owner-only mutations disabled. |
+
+---
+
+## Project Layout
+
+```text
+face-hunger/
 ├── backend/
-│   ├── __main__.py      # Entry point (python -m backend)
-│   ├── app.py           # FastAPI app factory
-│   ├── routers/         # One APIRouter per area (media, people, search, jobs, health, ...)
-│   ├── services/        # Service container, presenters, hybrid search
-│   ├── schemas.py       # Pydantic request bodies
-│   ├── migrations.py    # Versioned migrations (automatic backup first)
-│   ├── vectors/         # Multi-model embedding stores + usearch indexes
-│   ├── ml/              # ONNX runtime: SigLIP 2, DINOv2, provider selection
-│   ├── jobs/            # Priority job queue, handlers, file watcher
-│   ├── ops/             # Structured logging, health checks, backup/restore
-│   ├── worker.py        # Full-library scans
-│   └── ...
-├── scripts/fetch_models.py   # One-time manual model download
+│   ├── __main__.py           # Entry point (python -m backend)
+│   ├── app.py                # FastAPI app factory & static SPA serving
+│   ├── config.py             # Pydantic settings (LFS_* env vars)
+│   ├── engine.py             # Local RetinaFace + ArcFace ONNX engine (CoreML/CPU)
+│   ├── retinaface.py         # Fixed-shape CoreML-optimized RetinaFace detector
+│   ├── worker.py             # Full-library indexing & content-hash move preservation
+│   ├── clustering.py         # Incremental face clustering & identity scoring
+│   ├── people_graph.py       # Co-appearance graph metrics
+│   ├── match_learning.py     # Auto-tuning matching/review thresholds
+│   ├── dino_duplicates.py    # Near-duplicate detection via DINOv2 embeddings
+│   ├── db.py / migrations.py # SQLite WAL database & automatic backup migrations
+│   ├── native/               # macOS Vision OCR & subject mask Swift/Obj-C helpers
+│   ├── jobs/                 # Priority job queue, handlers & filesystem watcher
+│   ├── ml/                   # ONNX runtimes (SigLIP 2, DINOv2, VLM helpers)
+│   ├── ops/                  # Structured JSON logging, stdio resilience, backup/restore
+│   ├── routers/              # Modular FastAPI routers (media, people, search, jobs, auth, ...)
+│   ├── services/             # Business logic, presenters, packages, hybrid search, video
+│   ├── vectors/              # Memory-mapped float32 embedding stores + USearch ANN index
+│   └── video/                # Keyframe extraction & streaming conversion
 ├── frontend/
 │   ├── src/
-│   │   ├── App.tsx
-│   │   ├── pages/       # Home, People, Clusters, Review, ...
-│   │   ├── components/  # MediaGrid, MediaViewer, ...
-│   │   └── ...
+│   │   ├── App.tsx           # Shell navigation, Sidebar, BottomNav, CommandPalette & routes
+│   │   ├── pages/            # Photos, Search, People, Albums, Cleanup, Storage, Health, Settings, ...
+│   │   ├── components/       # PhotoViewer, MediaGrid, SelectionBar, LiquidGlass, Dialogs, ...
+│   │   ├── hooks/            # Shared React & TanStack Query hooks
+│   │   ├── lib/              # Graph layouts, scrollLock, searchChips, naming & timeline utils
+│   │   ├── styles/           # Design tokens, base, components, responsive & Liquid Glass CSS layers
+│   │   ├── virtual/          # Windowed virtual photo grid
+│   │   └── i18n.ts           # UI string catalog & automated i18n coverage tests
+│   ├── e2e/                  # Playwright multi-viewport Light/Dark UI & interaction tests
+│   ├── public/               # App icons, offline artwork, manifest.webmanifest, service worker
 │   └── package.json
+├── scripts/
+│   ├── fetch_models.py       # Explicit SHA-256 verified model downloader (SigLIP 2 / DINOv2)
+│   ├── model_sources.json    # Pinned upstream model commits and checksums
+│   ├── build_places_map.py   # Offline Natural Earth / regional map tile generator
+│   └── release_manifest.py   # Release source integrity checker
+├── tests/                    # Backend unit, migration, API contract & APFS regression tests
+├── .github/workflows/        # CI verification workflow
 ├── pyproject.toml
-├── .gitignore           # Excludes data, DB, node_modules, media
+├── requirements.lock
 └── README.md
 ```
 
-**Not in the repo (keep local only):**
-- `data/`, `*.db`, embeddings, thumbnails
-- `node_modules/`, `frontend/dist/`
-- Your real photo/video folders
+**Kept strictly local (excluded via `.gitignore`):**
+- `data/`, `*.db`, `*.sqlite*`, embeddings, thumbnails, local model caches
+- `models/`, `.insightface/`
+- `.env`, `config.local.*`, TLS certificates (`*.pem`, `*.key`)
+- `node_modules/`, `.venv/`, `frontend/dist/`, `.DS_Store`, `audit-reports/`
 
 ---
 
 ## Requirements
 
 - **Python** 3.11 – 3.13
-- **Node.js** 18+
-- macOS or Linux
+- **Node.js** 20.x, 22.x, or 24+ and `npm` (Node 22/24 LTS recommended for production builds)
+- **macOS** (Apple Silicon CoreML supported) or **Linux** (install C/C++ build tools for InsightFace; on macOS: `xcode-select --install`)
+- **FFmpeg & ffprobe** for optional video keyframe/conversion workflows
 
 ---
 
 ## Setup
 
-### Backend
-
+### 1. Backend
 ```bash
-cd local-face-search
-python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -e .
+# From project root
+python3.13 -m venv .venv
+source .venv/bin/activate
+python -m pip install -c requirements.lock '.[dev]'
+python -m pip check
 ```
 
-Optional faster search:
+> `requirements.lock` captures the tested macOS Apple Silicon / Python 3.13 environment. For Linux or another supported Python version, install `python -m pip install '.[dev]'`.
 
+Optional FAISS acceleration:
 ```bash
 pip install -e ".[faiss]"
 ```
 
-### Frontend
-
+### 2. Frontend
 ```bash
-cd frontend
-npm install
-npm run build
+npm --prefix frontend ci
+npm --prefix frontend run build
 ```
 
-### Optional models (text search, visual similarity)
+### 3. Face Recognition Models (Required for Face Indexing)
+Place your RetinaFace detector (`retinaface_r50.onnx`) and compatible InsightFace recognition ONNX (`w600k_r50.onnx` by default, or `glintr100.onnx` with `LFS_FACE_RECOGNIZER=glintr100.onnx`) inside `models/buffalo_l/`:
+- Keep the same recognition model for an existing library index (512-D embeddings from different models cannot be mixed).
+- The UI starts even without models present; face indexing loads them automatically when scanning.
 
+### 4. Optional Semantic & Duplicate Models (SigLIP 2 + DINOv2)
 ```bash
-python scripts/fetch_models.py   # SigLIP 2 + DINOv2-small into ./models (Apache-2.0)
+python scripts/fetch_models.py
+```
+Downloads verified models into `./models` using the pinned SHA-256 digests in `scripts/model_sources.json`.
+
+---
+
+## Running the App
+
+### Local Loopback (Recommended Default)
+```bash
+source .venv/bin/activate
+python -m backend
+```
+Open `http://127.0.0.1:8765` in your browser.
+
+### Private LAN over HTTPS
+Set a network passphrase inside **Settings** first, then start with TLS configured:
+```bash
+LFS_HOST=0.0.0.0 \
+LFS_TLS_CERTFILE=path/to/server-cert.pem \
+LFS_TLS_KEYFILE=path/to/server-key.pem \
+python -m backend
 ```
 
-Nothing is ever downloaded at runtime. Without these models, face search, filters and
-duplicates by hash all keep working.
-
-### Run
-
-```bash
-# from project root, with venv active
-LFS_HOST=127.0.0.1 python -m backend
-# or, with the venv active: face-hunger
-```
-
-Open the URL printed in the terminal (typically `http://127.0.0.1:8765`).
-
-To keep the app on this computer only, run `LFS_HOST=127.0.0.1 python -m backend` from the project root.
-The shared UI now uses an iOS-inspired Liquid Glass material in light and dark themes.
-
-After UI code changes:
-
+### After Editing Frontend Code
 ```bash
 cd frontend && npm run build
 ```
 
 ---
 
-## Checks
+## Verification & Checks
 
+### Frontend
 ```bash
-cd frontend && npx tsc -b && npx vitest run && npx vite build
+cd frontend
+npx tsc -b          # TypeScript strict check
+npx vitest run      # Unit & UI regression tests
+npx vite build      # Production build (dist/, no source maps)
+npx playwright test # Live multi-viewport E2E UI audit (requires running backend/preview)
 ```
+
+### Backend & Release Integrity
+```bash
+python -m ruff check backend scripts tests
+python -m pytest    # or: python -m unittest discover tests
+python scripts/release_manifest.py --check-index
+```
+
+> Opt-in migration verification against a real backup: `FH_PHASE_A_BACKUP=/path/to/backup/index.sqlite`
+
+---
 
 ## Operations
 
-- `GET /api/health` (liveness), `GET /api/health/library` (storage, integrity), Health page in the app.
-- Backups: Health page, `POST /api/backup/export`, or `python -m backend.ops.backup export`.
-  Restore is verified, staged, and applied on the next start; your current data is moved to
-  `data/backups/pre-restore-*`, never deleted.
-- Logs are JSON lines with a `request_id` (set `LFS_LOG_FORMAT=text` for plain text).
-- `LFS_HOST=127.0.0.1` keeps the server off your local network.
+- **Health & Integrity:** `GET /api/health`, `GET /api/health/library`, or open `#/health` in the UI.
+- **Backups & Restore:** Export/import via `#/health`, `POST /api/backup/export`, or `python -m backend.ops.backup export`. Restores are verified, staged, and applied on restart while moving previous state safely to `data/backups/pre-restore-*`.
+- **Offline Face-Vector Compaction:** Stop all Face Hunger processes cleanly, then run `python -m backend.ops.backup compact-faces`.
+- **Logs:** Structured JSON lines with `request_id` (`LFS_LOG_FORMAT=text` for terminal output). Both `sys.stdout` and `sys.stderr` use resilient wrappers so background/detached runs never fail on closed PTYs (`EIO`/`EPIPE`).
 
-## Recommended settings (starting point)
+---
+
+## Recommended Thresholds (Starting Point)
 
 | Setting | Suggested | Notes |
 |---------|-----------|--------|
-| Matching threshold | **0.48 – 0.52** | Lower merges more (more errors); higher is stricter |
-| Review threshold | **~0.62** | Below this → Review queue |
-| Avoid | **0.30** matching | Too aggressive; floods Review with bad matches |
+| Matching threshold | **0.48 – 0.52** | Lower merges more aggressively; higher is stricter |
+| Review threshold | **~0.62** | Confident matches above this; uncertain ones queue in Review |
+| Avoid | **0.30** matching | Floods Review with false positives |
 
-Use **Auto-tune from reviews** after many Yes/No decisions.
-
----
-
-## Privacy
-
-- Index and embeddings live only under your local data directory.
-- Originals are only read (or deleted/moved when *you* confirm).
-- Nothing is designed to upload your library to a remote server.
+Use **Auto-tune from reviews** after accumulating Yes/No review decisions.
 
 ---
 
-## Adding photos from a Windows PC or NAS
+## Adding Photos from a Windows PC or NAS (SMB)
 
-Face Hunger can index a folder that another computer shares on your network. It only ever
-**reads** from the share: thumbnails, faces, search data and edits are stored on the computer
-running Face Hunger. If the other computer is switched off, everything already indexed stays
-searchable and the library shows as *Offline* until it is back.
+Face Hunger only **reads** from network shares; thumbnails, faces, search indexes, and edits stay on the host Mac. When the share is unreachable, previously indexed items remain searchable and the library shows *Offline* until reconnected.
 
-### On the Windows PC (the computer that has the photos)
+### On Windows
+1. Create a dedicated read-only local user (e.g., `photos`).
+2. Right-click the photo folder → **Properties → Sharing → Advanced Sharing** → enable **Share this folder** and note the **Share name**.
+3. Under **Permissions**, remove `Everyone` and grant `photos` **Read** access only.
+4. Under the **Security** tab, confirm `photos` has **Read & execute**.
+5. Enable **File and printer sharing** for Private networks.
 
-1. Make an account for sharing (recommended): Settings > Accounts > Other users > Add account >
-   "I don't have this person's sign-in information" > "Add a user without a Microsoft account".
-   Give it a name (for example `photos`) and a password.
-2. Right-click the photo folder > Properties > Sharing > **Advanced Sharing** > tick
-   "Share this folder". Note the **Share name**.
-3. Click **Permissions**, remove "Everyone", add the `photos` account and tick only **Read**.
-4. On the **Security** tab of the same Properties window, make sure that account has "Read & execute".
-5. Settings > Network & Internet > Advanced network settings > Advanced sharing settings: turn on
-   **File and printer sharing** for Private networks. The network must be set to *Private*.
-6. Find the PC's name (Settings > System > About > Device name) or IP address (`ipconfig`).
+### On the Host Mac
+1. Open **Settings → Libraries → Add library**.
+2. Choose **Connect to network share** (or pick an already Finder-mounted `smb://` volume), enter host/IP, share name, username, and password.
+3. Select folders and start a scan. Network libraries periodically check for updates and automatically relink moved mount names via file-identity sampling without rescanning existing media.
 
-For a NAS, create a read-only user for the photo share in its admin page and enable SMB.
-
-### On the Mac running Face Hunger
-
-1. Open **Libraries** > **Add library**. A folder chooser opens; you never type a path.
-2. Under *Network shares* click **Connect to network share**. Enter the PC name or IP address, the
-   share name, the user name and password. Tick "Remember in Keychain" if you want reconnecting
-   to work without asking again. (**Discover on network** lists computers that announce
-   themselves; Windows PCs often do not, so typing the name is normal.)
-3. The chooser opens the share. Pick the folder (or tick several), check the summary, and press
-   **Select this folder**.
-4. Press **Scan now** on the new library. The first scan reads every photo and video; later scans
-   only read new and changed files. Network libraries are checked every 15 minutes (change this
-   under the library's Settings), because file-change notifications do not work over SMB.
-
-A share you already connected in Finder (Go > Connect to Server, `smb://PC-NAME/share`) appears
-under *Network shares* automatically.
-
-### If something goes wrong
-
-| What you see | What to check |
+| Symptom | What to check |
 | --- | --- |
-| "The user name or password was not accepted" | The account exists on the PC, has a password, and is in the share's Permissions. Try `PC-NAME\\photos` as the user name. |
-| "That computer could not be reached" | The PC is on and awake, both are on the same network, the name is right (try the IP address). |
-| "The computer answered but refused the file-sharing connection" | File and printer sharing is off, or the Windows firewall blocks it (allow "File and Printer Sharing"). |
-| "That computer has no shared folder with this name" | Use the exact Share name from the Sharing tab, not the folder's path. |
-| "This account is not allowed to open that shared folder" | Add Read permission on both the Sharing and Security tabs. |
-| "The two computers could not agree on a file-sharing version" | The device only offers SMB1. Enable SMB2 or newer on it. |
-| Library shows *Offline* | The PC is asleep or off, or the Mac left the network. Nothing is deleted. Press **Reconnect**; it also recovers by itself. |
-| The share came back under another name (`/Volumes/Photos-1`) | Face Hunger follows it automatically when it knows the share. Otherwise use **Relink** and pick the folder: a sample of files is compared first, and nothing is re-indexed. |
-| Folders cannot be listed on the Mac | System Settings > Privacy & Security > Files and Folders (or Network Volumes): allow the app that runs Face Hunger (for example Terminal). |
-| Scans are slow | Wired network beats Wi-Fi. Lower or raise "Files read at the same time" in the library's Settings; turn off "Scan videos" if you only want photos. |
+| Username or password rejected | Verify account password and share permissions (try `PC-NAME\photos`). |
+| Computer could not be reached | Confirm same network, PC awake, or try IP address. |
+| Connection refused | Enable File & Printer Sharing and allow it in Windows Firewall. |
+| Share not found | Use the exact **Share name**, not the local Windows folder path. |
+| Access denied | Grant Read permissions on both **Sharing** and **Security** tabs. |
+| Protocol mismatch | Enable SMB2 or newer (disable SMB1-only). |
+| Folders cannot be listed on Mac | Grant **Files and Folders / Network Volumes** permission to Terminal/Python in macOS Privacy & Security. |
 
-Limits: connecting from inside the app is implemented for macOS (and through `gio` on Linux,
-`net use` on Windows, both untested here). Shares are mounted read-write by macOS when you give a
-password; Face Hunger still refuses to write to them, with one exception: **Permanent delete** (Deleted tab, after typing DELETE) removes the original on the share. Give the share account read-only access if you never want that to be possible.
+---
+
+## Training Face Dataset Export (`112 × 112`)
+
+Open **Face dataset** (`#/dataset`), choose a preset (`Training quality` default or `All assigned`), inspect excluded/eligible counts, choose an external output folder (outside indexed libraries), and click **Create face dataset**:
+- Outputs `face-dataset-<id>/person_<id>/face_<id>.jpg`, `manifest.csv`, and resume checkpoint `.face-hunger.sqlite`.
+- Uses the same five-point ArcFace `112 × 112` similarity transform from upright originals or video frame timestamps—never upscaling thumbnails and never modifying source files.
 
 ---
 
 ## License
 
-Personal / private use. Add an explicit license file if you publish the project publicly.
+Personal / private use. Add an explicit open-source license file if publishing publicly.

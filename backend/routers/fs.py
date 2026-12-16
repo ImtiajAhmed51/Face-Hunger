@@ -33,6 +33,11 @@ def is_local_client(request: Request) -> bool:
     host = request.client.host if request.client else ""
     if host == "testclient":  # Starlette's in-process test client
         return True
+    # Opening the app at this Mac's own network address (http://192.168.x.x:8765) is still this Mac:
+    # the connection then starts and ends at the same address.
+    server = (request.scope.get("server") or (None,))[0]
+    if host and server and host == server:
+        return True
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:

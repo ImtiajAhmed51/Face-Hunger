@@ -96,15 +96,15 @@ class Space:
 
     # -- index lifecycle ---------------------------------------------------
     def _fold(self, rows: list[dict]) -> int:
-        keys, vecs = [], []
-        for row in rows:
-            try:
-                vecs.append(self.file.read(row["offset"], row["sha"]))
-                keys.append(row["key"])
-            except ValueError as exc:
-                logger.warning("%s: skipping unreadable vector for %s: %s", self.key, row["key"], exc)
+        if not rows:
+            return 0
+        ok, matrix = self.file.read_many([r["offset"] if isinstance(r["offset"], int) else -1 for r in rows],
+                                         [r["sha"] for r in rows])
+        for row in (r for r, good in zip(rows, ok) if not good):
+            logger.warning("%s: skipping unreadable vector for %s", self.key, row["key"])
+        keys = [r["key"] for r, good in zip(rows, ok) if good]
         if keys:
-            self.ann.upsert(keys, np.stack(vecs))
+            self.ann.upsert(keys, matrix)
         return len(keys)
 
     def _change_sequence(self) -> int:
@@ -288,7 +288,19 @@ class Space:
                 "ON CONFLICT(model_key, media_id) DO UPDATE SET priority=MAX(priority, excluded.priority), attempts=0",
                 [(self.key, int(m), int(priority)) for m in media_ids])
 
+    def retry_unreachable(self) -> int:
+        """Give files that failed only because they could not be reached (drive disconnected,
+        share offline) their attempts back; a real decode error keeps its count."""
+        with self.db.connect() as conn:
+            return conn.execute(
+                "UPDATE embedding_queue SET attempts=0, last_error=NULL WHERE model_key=? AND attempts>0 AND ("
+                "last_error LIKE 'FileNotFoundError%' OR last_error LIKE 'PermissionError%' OR last_error LIKE 'OSError%' "
+                "OR last_error LIKE 'TimeoutError%' OR last_error LIKE 'LibraryOffline%')", (self.key,)).rowcount
+
     def _record_failures(self, failures: list[tuple[int, str]]) -> None:
+        # A file that is not there right now (drive unplugged, share offline) is not a failed file:
+        # it must not use up its attempts, or a short disconnect gives up on thousands of items.
+        failures = [(mid, err) for mid, err in failures if not err.startswith(("FileNotFoundError", "LibraryOffline"))]
         if not failures:
             return
         with self.db.connect() as conn:
@@ -316,7 +328,9 @@ def run_backfill(space: Space, embedder: Embedder, *, checkpoint: Callable[[], N
     if embedder.spec.key != space.key:
         raise ValueError("Embedder does not produce vectors for this space")
     space.ensure_ready()
+    space.retry_unreachable()
     done = failed = 0
+    unreachable = 0
     failed_ids: set[int] = set()  # retried on the next run, not in a tight loop
     yielded = False
     total_pending = space.coverage()
@@ -329,6 +343,14 @@ def run_backfill(space: Space, embedder: Embedder, *, checkpoint: Callable[[], N
         rows = space.pending(take, exclude=failed_ids)
         if not rows:
             break
+        # Files that cannot be reached now are skipped for this run without costing an attempt.
+        missing = [row for row in rows if row.get("path") and not Path(row["path"]).exists()]
+        if missing:
+            failed_ids.update(row["id"] for row in missing)
+            unreachable += len(missing)
+            rows = [row for row in rows if row not in missing]
+            if not rows:
+                continue
         results = embedder.embed_media(rows)
         good, bad = [], []
         for row, result in zip(rows, results):
@@ -345,7 +367,7 @@ def run_backfill(space: Space, embedder: Embedder, *, checkpoint: Callable[[], N
         progress({"embedded": done, "failed": failed, "filled": total_pending["filled"] + done,
                   "total": total_pending["total"]})
     space.maybe_save(force=True)
-    return {"embedded": done, "failed": failed, "yielded": yielded, "coverage": space.coverage()}
+    return {"embedded": done, "failed": failed, "unreachable": unreachable, "yielded": yielded, "coverage": space.coverage()}
 
 
 class VectorSpaces:

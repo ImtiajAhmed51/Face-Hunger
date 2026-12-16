@@ -27,7 +27,9 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 import zipfile
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -39,10 +41,29 @@ FORMAT_VERSION = 1
 PENDING = "restore-pending"
 DB_NAME = "index.sqlite"
 LIVE_FILES = (DB_NAME, f"{DB_NAME}-wal", f"{DB_NAME}-shm", "embeddings.bin", "media_embeddings.bin", "face-model.json")
+DERIVED_PATHS = ("vectors", "thumbnails", "previews", "video_cache", "ocr.sqlite", "ocr.sqlite-wal",
+                 "ocr.sqlite-shm", "model_cache/person-outlines", "indexing_checkpoints")
+RESET_ARCHIVE_PATHS = ("duplicate-bin",)
 
 
 class BackupError(ValueError):
     pass
+
+
+def _strip_network_credentials(snapshot: Path) -> None:
+    with closing(sqlite3.connect(snapshot, isolation_level=None)) as conn:
+        conn.execute("PRAGMA secure_delete=ON")
+        removed = 0
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'").fetchone():
+            removed += conn.execute("DELETE FROM settings WHERE key GLOB 'lan_*'").rowcount
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_sessions'").fetchone():
+            removed += conn.execute("DELETE FROM lan_sessions").rowcount
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_attempts'").fetchone():
+            removed += conn.execute("DELETE FROM lan_attempts").rowcount
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lan_viewers'").fetchone():
+            removed += conn.execute("DELETE FROM lan_viewers").rowcount
+        if removed:
+            conn.execute("VACUUM")
 
 
 def _stamp() -> str:
@@ -77,7 +98,7 @@ def export_backup(db, data_dir: Path, *, include_thumbnails: bool = False, check
     data_dir = Path(data_dir)
     out_dir = data_dir / "exports"
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / f"face-hunger-backup-{_stamp()}.zip"
+    target = out_dir / f"face-hunger-backup-{_stamp()}-{time.time_ns()}.zip"
     files = _payload_files(data_dir, include_thumbnails)
     total = sum(p.stat().st_size for _, p in files)
     need = total + (data_dir / DB_NAME).stat().st_size
@@ -97,6 +118,7 @@ def export_backup(db, data_dir: Path, *, include_thumbnails: bool = False, check
                     conn.backup(dest)  # consistent snapshot while the app keeps writing
                 finally:
                     dest.close()
+            _strip_network_credentials(snapshot)
             checkpoint()
             with zipfile.ZipFile(partial, "w", allowZip64=True) as zf:
                 entries = [(DB_NAME, snapshot, zipfile.ZIP_DEFLATED)] + [(n, p, zipfile.ZIP_STORED) for n, p in files]
@@ -183,9 +205,10 @@ def stage_restore(path: Path, data_dir: Path, checkpoint: Callable[[], None] = l
     if shutil.disk_usage(data_dir).free < need * 1.1:
         raise BackupError(f"Not enough free space to restore this backup ({need / 1e9:.2f} GB needed)")
     pending = Path(data_dir) / PENDING
-    if pending.exists():
-        shutil.rmtree(pending)
-    pending.mkdir(parents=True)
+    try:
+        pending.mkdir(parents=True)
+    except FileExistsError as exc:
+        raise BackupError("A restore or reset is already staged or incomplete. Resolve it before staging another.") from exc
     with zipfile.ZipFile(path) as zf:
         for name in manifest["files"]:
             checkpoint()
@@ -193,9 +216,89 @@ def stage_restore(path: Path, data_dir: Path, checkpoint: Callable[[], None] = l
             dest.parent.mkdir(parents=True, exist_ok=True)
             with zf.open(name) as src, dest.open("wb") as out:
                 shutil.copyfileobj(src, out, 4 << 20)
+    snapshot = pending / DB_NAME
+    if _sha256(snapshot, checkpoint) != manifest["files"][DB_NAME]["sha256"]:
+        raise BackupError("Staged database changed during extraction")
+    _strip_network_credentials(snapshot)
+    manifest["files"][DB_NAME] = {"bytes": snapshot.stat().st_size, "sha256": _sha256(snapshot, checkpoint)}
     (pending / "READY").write_text(json.dumps({"source": str(path), "manifest": manifest}))
     return {"staged": True, "restart_required": True, "files": len(manifest["files"]),
             "created_at": manifest["created_at"]}
+
+
+def stage_fresh_library(db, data_dir: Path) -> dict:
+    """Prepare an empty library and keep the current generation intact until restart."""
+    from ..db import Database
+
+    pending = Path(data_dir) / PENDING
+    preferences = db.all("SELECT key,value FROM settings WHERE key IN ('theme','lan_pin_hash','lan_guest_enabled')")
+    with tempfile.TemporaryDirectory(prefix="library-reset-", dir=data_dir) as scratch:
+        source = Path(scratch) / DB_NAME
+        fresh = Database(source)
+        with fresh.connect() as conn:
+            conn.executemany("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)",
+                             [(row["key"], row["value"]) for row in preferences])
+            conn.commit()
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        entry = {"bytes": source.stat().st_size, "sha256": _sha256(source)}
+        try:
+            pending.mkdir(mode=0o700)
+        except FileExistsError as exc:
+            raise BackupError("A restore or reset is already staged or incomplete. Resolve it before resetting.") from exc
+        os.replace(source, pending / DB_NAME)
+        marker = pending / "READY.tmp"
+        marker.write_text(json.dumps({"reset": True, "manifest": {"files": {DB_NAME: entry}}}))
+        os.replace(marker, pending / "READY")
+    return {"ok": True, "staged": True, "restart_required": True}
+
+
+def compact_face_store(data_dir: Path) -> dict:
+    """Copy only referenced face vectors into a new generation while the app is stopped."""
+    from ..db import _worker_lock_held
+    from ..embeddings import VECTOR_BYTES, EmbeddingStore
+    from .instance import library_instance
+
+    data_dir = Path(data_dir).resolve()
+    pending = data_dir / PENDING
+    with library_instance(data_dir):
+        if pending.exists():
+            raise BackupError("A staged restore or maintenance operation already exists")
+        if _worker_lock_held(data_dir):
+            raise BackupError("Stop indexing before compacting face embeddings")
+        original = data_dir / "embeddings.bin"
+        if not original.is_file() or original.is_symlink():
+            raise BackupError("Face embedding store is missing or is not a regular managed file")
+        original_bytes = original.stat().st_size
+        with tempfile.TemporaryDirectory(prefix="face-compaction-", dir=data_dir) as scratch:
+            directory = Path(scratch)
+            db_file = directory / DB_NAME
+            vector_file = directory / "embeddings.bin"
+            source_uri = (data_dir / DB_NAME).as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(source_uri, uri=True)) as source, closing(sqlite3.connect(db_file)) as copied:
+                source.backup(copied)
+            with (closing(sqlite3.connect(db_file)) as copied, copied,
+                  EmbeddingStore(original, read_only=True) as old, vector_file.open("xb") as new):
+                for face_id, offset, sha in copied.execute(
+                    "SELECT id,embedding_offset,embedding_sha FROM faces ORDER BY id"
+                ):
+                    vector = old.read(offset, sha).astype("<f4", copy=False).tobytes()
+                    position = new.tell()
+                    new.write(vector)
+                    copied.execute("UPDATE faces SET embedding_offset=? WHERE id=?", (position, face_id))
+                new.flush()
+                os.fsync(new.fileno())
+                copied.execute("DELETE FROM face_confidence")
+                copied.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('face_index_generation',?)",
+                               (json.dumps(os.urandom(16).hex()),))
+            active_bytes = vector_file.stat().st_size
+            if active_bytes % VECTOR_BYTES:
+                raise BackupError("Compacted embeddings are misaligned")
+            files = {path.name: {"bytes": path.stat().st_size, "sha256": _sha256(path)}
+                     for path in (db_file, vector_file)}
+            (directory / "READY").write_text(json.dumps({"face_compaction": True, "manifest": {"files": files}}))
+            os.rename(directory, pending)
+            result = apply_pending_restore(data_dir)
+        return {**(result or {}), "original_bytes": original_bytes, "active_bytes": active_bytes}
 
 
 def apply_pending_restore(data_dir: Path) -> dict | None:
@@ -204,27 +307,69 @@ def apply_pending_restore(data_dir: Path) -> dict | None:
     pending = data_dir / PENDING
     if not (pending / "READY").is_file():
         return None
-    aside = data_dir / "backups" / f"pre-restore-{_stamp()}"
-    aside.mkdir(parents=True)
-    for name in LIVE_FILES:
-        if (data_dir / name).exists():
-            os.replace(data_dir / name, aside / name)
-    if (data_dir / "vectors").is_dir():
-        os.replace(data_dir / "vectors", aside / "vectors")
-    moved = 0
-    for src in sorted(pending.rglob("*")):
-        if src.is_file() and src.name != "READY":
-            rel = src.relative_to(pending)
-            dest = data_dir / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if rel.parts[0] == "thumbnails" and dest.exists():
-                continue
-            os.replace(src, dest)
-            moved += 1
-    info = json.loads((pending / "READY").read_text())
+    ready = pending / "READY"
+    info = json.loads(ready.read_text())
+    files = info["manifest"]["files"]
+    if DB_NAME not in files or any(not _expected_name(name) for name in files):
+        raise BackupError("Invalid staged restore manifest")
+    if info.get("face_compaction"):
+        from ..vectors.specs import FACE_ARCFACE
+
+        if set(files) != {DB_NAME, "embeddings.bin"}:
+            raise BackupError("Invalid face-compaction manifest")
+        archive_paths = (*LIVE_FILES[:4], f"vectors/{FACE_ARCFACE.slug}.usearch", "indexing_checkpoints")
+    else:
+        archive_paths = (*LIVE_FILES, *DERIVED_PATHS, *(RESET_ARCHIVE_PATHS if info.get("reset") else ()))
+
+    if "previous" not in info:
+        # A legacy partially applied restore has no journal. Stop before moving any live files.
+        for name, entry in files.items():
+            staged = pending / name
+            if not staged.is_file() or staged.stat().st_size != entry["bytes"] or _sha256(staged) != entry["sha256"]:
+                raise BackupError(f"Incomplete staged backup ({name}). Stage the verified archive again.")
+        backups = data_dir / "backups"
+        backups.mkdir(exist_ok=True)
+        aside = Path(tempfile.mkdtemp(prefix=f"pre-restore-{_stamp()}-", dir=backups))
+        info["previous"] = aside.name
+        marker = pending / "READY.tmp"
+        marker.write_text(json.dumps(info))
+        os.replace(marker, ready)
+    else:
+        previous = info["previous"]
+        if Path(previous).name != previous or not previous.startswith("pre-restore-"):
+            raise BackupError("Invalid restore journal")
+        aside = data_dir / "backups" / previous
+        if not aside.is_dir():
+            raise BackupError("Previous-generation restore folder is missing")
+
+    installing = pending / "INSTALLING"
+    if not installing.exists():
+        # Each rename is atomic. No restored file is installed until this phase ends.
+        for name in archive_paths:
+            live = data_dir / name
+            if live.exists():
+                saved = aside / name
+                if saved.exists():
+                    if name in DERIVED_PATHS and live.is_dir() and not any(live.iterdir()):
+                        # Config.prepare() may recreate empty cache directories on restart.
+                        continue
+                    raise BackupError(f"Conflicting previous-generation file: {name}")
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(live, saved)
+        installing.touch()
+
+    for name, entry in files.items():
+        staged, live = pending / name, data_dir / name
+        if staged.exists():
+            live.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(staged, live)
+        if not live.is_file() or live.stat().st_size != entry["bytes"] or _sha256(live) != entry["sha256"]:
+            raise BackupError(f"Restored file failed verification: {name}")
+
+    ready.unlink()  # commit before cleaning up the journal
     shutil.rmtree(pending)
-    logger.warning("Restored backup from %s (%d files); previous data kept in %s", info.get("source"), moved, aside)
-    return {"restored_files": moved, "previous_data": str(aside), "source": info.get("source")}
+    logger.warning("Restored backup (%d files); previous data kept in %s", len(files), aside)
+    return {"restored_files": len(files), "previous_data": str(aside), "source": info.get("source")}
 
 
 def list_backups(data_dir: Path) -> list[dict]:
@@ -250,8 +395,12 @@ def main(argv=None) -> int:
     exp.add_argument("--thumbnails", action="store_true")
     res = sub.add_parser("restore")
     res.add_argument("archive")
+    sub.add_parser("compact-faces", help="Compact the active face store while the app is stopped")
     args = parser.parse_args(argv)
     config = Config()
+    if args.command == "compact-faces":
+        print(compact_face_store(config.data_dir))
+        return 0
     config.prepare()
     if args.command == "export":
         result = export_backup(Database(config.data_dir / DB_NAME), config.data_dir, include_thumbnails=args.thumbnails)

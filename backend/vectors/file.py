@@ -102,6 +102,34 @@ class VectorFile:
             raise ValueError(f"Vector checksum mismatch at {offset}")
         return np.frombuffer(data, dtype="<f4").astype(np.float32, copy=True)
 
+    def read_many(self, offsets, shas, *, verify: bool = True) -> tuple[np.ndarray, np.ndarray]:
+        """Read many records at once through a read-only memory map: (ok mask, matrix of the ok rows).
+
+        Only the pages holding the requested records are read; the file is never loaded whole. A record
+        that is out of range, misaligned or fails its checksum is left out (``ok`` is False for it)."""
+        offsets = np.asarray(offsets, dtype=np.int64)
+        ok = np.zeros(len(offsets), dtype=bool)
+        if not len(offsets):
+            return ok, np.zeros((0, self.dim), np.float32)
+        with self._lock:
+            size = os.fstat(self._fd).st_size
+        records = size // self.record
+        valid = (offsets >= 0) & (offsets % self.record == 0) & (offsets // self.record < records)
+        if not records or not valid.any():
+            return ok, np.zeros((0, self.dim), np.float32)
+        mapped = np.memmap(self.path, dtype="<f4", mode="r", shape=(records, self.dim))
+        try:
+            rows = np.flatnonzero(valid)
+            matrix = np.array(mapped[offsets[rows] // self.record], dtype="<f4")
+        finally:
+            mapped._mmap.close()
+            del mapped
+        if verify:
+            good = [hashlib.sha256(row.tobytes()).hexdigest() == shas[i] for i, row in zip(rows, matrix)]
+            rows, matrix = rows[good], matrix[good]
+        ok[rows] = True
+        return ok, matrix.astype(np.float32, copy=False)
+
     def close(self) -> None:
         with self._lock:
             if self._fd is not None:

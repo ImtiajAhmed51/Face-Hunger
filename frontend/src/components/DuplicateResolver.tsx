@@ -1,5 +1,5 @@
 import { Button } from "@/components/primitives/button";
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type WheelEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { bytes, dateLabel, mutate, number } from "../api";
 import { undoAudit } from "../audit";
 import { useAction, useApp } from "../context";
@@ -29,8 +29,7 @@ function useSyncedZoom() {
     return scale === 1 ? { scale: 1, x: 0, y: 0 } : { ...v, scale };
   }), []);
   const handlers = {
-    onWheel: (e: WheelEvent) => { e.preventDefault(); zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15); },
-    onPointerDown: (e: PointerEvent) => { drag.current = { x: e.clientX, y: e.clientY }; (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); },
+    onPointerDown: (e: PointerEvent) => { if (view.scale === 1) return; drag.current = { x: e.clientX, y: e.clientY }; (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); },
     onPointerMove: (e: PointerEvent) => {
       if (!drag.current) return;
       const dx = e.clientX - drag.current.x, dy = e.clientY - drag.current.y;
@@ -38,18 +37,30 @@ function useSyncedZoom() {
       setView((v) => (v.scale === 1 ? v : { ...v, x: v.x + dx / v.scale, y: v.y + dy / v.scale }));
     },
     onPointerUp: () => { drag.current = null; },
+    onPointerCancel: () => { drag.current = null; },
   };
   return { view, zoom, reset, handlers };
 }
 
-function Pane({ item, decision, view, handlers, label, score }: {
+function Pane({ item, decision, view, handlers, onZoom, label, score }: {
   item: ResolverItem; decision: "keep" | "remove"; view: { scale: number; x: number; y: number };
-  handlers: ReturnType<typeof useSyncedZoom>["handlers"]; label: string; score?: number;
+  handlers: ReturnType<typeof useSyncedZoom>["handlers"]; onZoom: (factor: number) => void; label: string; score?: number;
 }) {
   const t = useT();
+  const stageRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const onWheel = (e: globalThis.WheelEvent) => {
+      e.preventDefault();
+      onZoom(e.deltaY < 0 ? 1.15 : 1 / 1.15);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [onZoom]);
   return (
     <figure className={`compare-pane ${decision}`}>
-      <div className="compare-stage" {...handlers}>
+      <div ref={stageRef} className={`compare-stage${view.scale > 1 ? " is-zoomed" : ""}`} {...handlers}>
         <img src={item.kind === "photo" ? `/api/media/${item.id}/preview` : `/api/media/${item.id}/thumbnail`} alt={item.name} draggable={false}
           style={{ transform: `scale(${view.scale}) translate(${view.x}px, ${view.y}px)` }} />
         <span className={`compare-badge ${decision}`}>{decision === "keep" ? t("dupes.keep") : t("dupes.remove")}</span>
@@ -113,24 +124,26 @@ export function DuplicateResolver({ groups, onClose, title }: { groups: Resolver
       if (e.target instanceof HTMLElement && e.target.closest("input,textarea,select")) return;
       if (e.metaKey || e.ctrlKey || e.altKey || !group) return;
       const key = e.key.toLowerCase();
+      const onInteractive = e.target instanceof HTMLElement && !!e.target.closest("button,a");
+      if (key === "enter" && onInteractive) return;
       const map: Record<string, () => void> = {
         arrowright: () => { setIndex((i) => Math.min(groups.length - 1, i + 1)); setOther(1); zoom.reset(); },
         arrowleft: () => { setIndex((i) => Math.max(0, i - 1)); setOther(1); zoom.reset(); },
         enter: () => { if (index < groups.length - 1) { setIndex(index + 1); setOther(1); zoom.reset(); } },
-        tab: () => setOther((o) => (o % Math.max(1, candidates.length)) + 1),
+        c: () => setOther((o) => (o % Math.max(1, candidates.length)) + 1),
         k: () => right && set(right.id, "keep"),
         x: () => right && set(right.id, "remove"),
         s: () => right && (set(right.id, "keep"), kept && set(kept.id, "remove")),
         "+": () => zoom.zoom(1.5), "=": () => zoom.zoom(1.5), "-": () => zoom.zoom(1 / 1.5), "0": zoom.reset,
         f: () => setFreeSpace((v) => !v),
-        r: resolve,
+        r: () => { if (totals.removed && !action.busy) resolve(); },
       };
       if (/^[1-9]$/.test(key) && Number(key) <= candidates.length) { e.preventDefault(); setOther(Number(key)); return; }
       if (map[key]) { e.preventDefault(); map[key](); }
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [group, groups.length, index, candidates.length, right, kept, set, zoom, resolve]);
+  }, [group, groups.length, index, candidates.length, right, kept, set, zoom, resolve, totals.removed, action.busy]);
 
   if (!group || !kept) return null;
   const scores = group.suggestion.scores;
@@ -142,9 +155,14 @@ export function DuplicateResolver({ groups, onClose, title }: { groups: Resolver
           <span>{t("dupes.totals", { count: number(totals.removed), size: bytes(totals.bytesFreed) })}</span>
         </div>
         <div className="compare">
-          <Pane item={kept} decision="keep" view={zoom.view} handlers={zoom.handlers} label={t("dupes.left")} score={scores[String(kept.id)]} />
-          {right && <Pane item={right} decision={decision[right.id]} view={zoom.view} handlers={zoom.handlers}
+          <Pane item={kept} decision="keep" view={zoom.view} handlers={zoom.handlers} onZoom={zoom.zoom} label={t("dupes.left")} score={scores[String(kept.id)]} />
+          {right && <Pane item={right} decision={decision[right.id]} view={zoom.view} handlers={zoom.handlers} onZoom={zoom.zoom}
             label={t("dupes.right", { n: candidates.indexOf(right) + 1, total: candidates.length })} score={scores[String(right.id)]} />}
+        </div>
+        <div className="inline-actions" role="group" aria-label={t("dupes.comparisonZoom")}>
+          <Button type="button" className="button small" onClick={() => zoom.zoom(1 / 1.5)} disabled={zoom.view.scale === 1}>{t("dupes.zoomOut")}</Button>
+          <Button type="button" className="button small" onClick={zoom.reset} aria-label={t("dupes.resetZoom")}>{Math.round(zoom.view.scale * 100)}%</Button>
+          <Button type="button" className="button small" onClick={() => zoom.zoom(1.5)} disabled={zoom.view.scale >= 8}>{t("dupes.zoomIn")}</Button>
         </div>
         <p className="small-text muted">{t("dupes.suggested", { reason: group.suggestion.reason })}</p>
         <ul className="resolver-items" aria-label={t("dupes.items")}>
@@ -162,14 +180,14 @@ export function DuplicateResolver({ groups, onClose, title }: { groups: Resolver
           {t("dupes.freeSpace")}
         </label>
         <div className="kbd-hints" aria-label={t("dupes.keys")}>
-          <span><kbd>←</kbd><kbd>→</kbd> {t("dupes.keyGroups")}</span><span><kbd>Tab</kbd>/<kbd>1</kbd>–<kbd>9</kbd> {t("dupes.keyCompare")}</span>
+          <span><kbd>←</kbd><kbd>→</kbd> {t("dupes.keyGroups")}</span><span><kbd>C</kbd>/<kbd>1</kbd>–<kbd>9</kbd> {t("dupes.keyCompare")}</span>
           <span><kbd>K</kbd> {t("dupes.keep")}</span><span><kbd>X</kbd> {t("dupes.remove")}</span><span><kbd>S</kbd> {t("dupes.keySwap")}</span>
           <span><kbd>+</kbd><kbd>−</kbd><kbd>0</kbd> {t("dupes.keyZoom")}</span><span><kbd>F</kbd> {t("dupes.keyFree")}</span><span><kbd>R</kbd> {t("dupes.keyResolve")}</span>
         </div>
         <ErrorNotice error={action.error} />
       </div>
       <div className="dialog-footer">
-        <Button className="button" onClick={onClose}>{t("common.close")}</Button>
+        <Button type="button" className="button" disabled={action.busy} onClick={onClose}>{t("common.close")}</Button>
         <Button className="button primary" disabled={!totals.removed || action.busy} onClick={resolve}>
           {t("dupes.resolveAll", { count: number(totals.removed), size: bytes(totals.bytesFreed) })}
         </Button>

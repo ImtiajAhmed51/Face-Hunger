@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 
@@ -21,23 +22,32 @@ from ..services.soft_originals import _list_converted_backups, _list_soft_origin
 
 router = APIRouter()
 
-@router.get("/api/cleanup")
-def get_cleanup():
-    counts = _cleanup_counts()
-    failed_media = [_media_row(r) for r in db.all(
-        "SELECT * FROM media WHERE status='failed' AND deleted_at IS NULL ORDER BY id DESC LIMIT 50"
-    )]
-    missing_media = [_media_row(r) for r in db.all(
-        "SELECT * FROM media WHERE missing=1 AND deleted_at IS NULL ORDER BY id DESC LIMIT 50"
-    )]
-    possible = []
-    diagnostics = {}
+def _issue_media(where: str) -> list[dict]:
+    return [_media_row(r) for r in db.all(
+        f"SELECT * FROM media WHERE {where} AND deleted_at IS NULL ORDER BY id DESC LIMIT 50")]
+
+
+def _possible_people() -> tuple[list[dict], dict]:
+    """People that may be the same person (face comparison; takes seconds on a large library)."""
+    possible: list[dict] = []
+    diagnostics: dict = {}
     try:
         from ..merge_evidence import suggestions
         for pair in suggestions(db, store, cluster, _settings().get('matching_threshold', .48), diagnostics):
             possible.append({**pair, 'a': _person_row(pair['a']), 'b': _person_row(pair['b'])})
     except Exception:
         logging.getLogger(__name__).exception("Duplicate-people evidence scan failed")
+    return possible, diagnostics
+
+
+@router.get("/api/cleanup")
+def get_cleanup():
+    """Everything at once (kept for compatibility). The Cleanup page uses the per-tab endpoints below,
+    so it opens without waiting for the slow face comparison and folder scans."""
+    counts = _cleanup_counts()
+    failed_media = _issue_media("status='failed'")
+    missing_media = _issue_media("missing=1")
+    possible, diagnostics = _possible_people()
 
     # Frontend "Duplicate candidates" count uses `duplicates` — show pair count there
     counts["duplicates"] = len(possible)
@@ -57,6 +67,48 @@ def get_cleanup():
         "converted_backups": converted_backups,
         "embedding_errors": None,
     }
+
+
+# ---- Per-tab endpoints: each Cleanup tab loads only what it shows. All read-only. ----
+@router.get("/api/cleanup/summary")
+def cleanup_summary():
+    """Quick counts from the database only (no face comparison, no folder scan)."""
+    return _cleanup_counts()
+
+
+@router.get("/api/cleanup/files")
+def cleanup_files(kind: Literal["failed", "missing"]):
+    """Up to 50 failed or missing files, newest first."""
+    return {"items": _issue_media("status='failed'" if kind == "failed" else "missing=1")}
+
+
+@router.get("/api/cleanup/people")
+def cleanup_people():
+    """People that may be the same person, ranked by how alike their best faces are."""
+    possible, diagnostics = _possible_people()
+    return {"items": possible, "diagnostics": diagnostics}
+
+
+@router.get("/api/cleanup/originals")
+def cleanup_originals():
+    """Originals kept beside converted videos (*.lfs_original), found by scanning the library folders."""
+    return {"items": _list_soft_originals()}
+
+
+@router.get("/api/cleanup/converted")
+def cleanup_converted():
+    """Playback copies and older conversion backups."""
+    return {"items": _list_converted_backups()}
+
+
+@router.get("/api/same-person")
+def same_person_suggestions():
+    """People that are probably one individual: shown on the People page to merge or keep apart."""
+    from ..merge_evidence import suggestions
+    diagnostics: dict = {}
+    items = [{**pair, "a": _person_row(pair["a"]), "b": _person_row(pair["b"])}
+             for pair in suggestions(db, store, cluster, _settings().get("matching_threshold", .48), diagnostics)]
+    return {"items": items, "diagnostics": diagnostics}
 
 
 @router.post("/api/cleanup/check")

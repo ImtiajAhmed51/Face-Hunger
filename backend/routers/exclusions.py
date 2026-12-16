@@ -36,6 +36,11 @@ def list_exclusions():
 def add_exclusion(body: ExclusionBody, request: Request):
     _require_csrf(request)
     with db.connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not conn.execute("SELECT 1 FROM people WHERE id=?", (body.person_id,)).fetchone():
+            raise HTTPException(404, "Person not found")
+        if not conn.execute("SELECT 1 FROM media WHERE id=?", (body.media_id,)).fetchone():
+            raise HTTPException(404, "Media not found")
         conn.execute(
             "INSERT OR IGNORE INTO exclusions(person_id, media_id) VALUES (?,?)",
             (body.person_id, body.media_id),
@@ -45,20 +50,12 @@ def add_exclusion(body: ExclusionBody, request: Request):
 
 
 @router.delete("/api/exclusions")
-async def remove_exclusion(request: Request):
+def remove_exclusion(body: ExclusionBody, request: Request):
     _require_csrf(request)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(400, "Invalid JSON body")
-    person_id = body.get("person_id")
-    media_id = body.get("media_id")
-    if person_id is None or media_id is None:
-        raise HTTPException(400, "person_id and media_id required")
     with db.connect() as conn:
         conn.execute(
             "DELETE FROM exclusions WHERE person_id=? AND media_id=?",
-            (person_id, media_id),
+            (body.person_id, body.media_id),
         )
     cluster.invalidate()
     return {"ok": True}

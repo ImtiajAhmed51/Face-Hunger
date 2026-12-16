@@ -1,3 +1,5 @@
+import type { IconName } from './components/Icon';
+
 /** Command palette model: pure ranking so it can be unit tested. */
 export interface Command {
   id: string;
@@ -5,6 +7,8 @@ export interface Command {
   label: string;
   hint?: string;
   keywords?: string;
+  icon?: IconName;
+  avatar?: string | null;
   run: () => void;
 }
 

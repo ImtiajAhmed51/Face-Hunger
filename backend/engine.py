@@ -8,7 +8,9 @@ On Apple Silicon, prefers CoreMLExecutionProvider when
 available in the installed onnxruntime build.
 """
 
+import contextlib
 import hashlib
+import io
 import json
 import logging
 import os
@@ -19,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from .embeddings import DIMENSION, normalize
-from .quality import face_quality
+from .quality import face_pose, face_quality, face_sharpness
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +72,12 @@ def _provider_label(provider: str | None) -> str:
 class Engine:
     def __init__(self, config):
         self.model_dir = Path(config.model_dir) / "buffalo_l"
+        self.recognizer_file = str(getattr(config, "face_recognizer", "w600k_r50.onnx"))
+        self.detector_choice = str(getattr(config, "face_detector", "retinaface_r50.onnx"))
         self.data_dir = Path(config.data_dir)
         self.detection_threshold = float(getattr(config, "face_detection_threshold", 0.6))
         self.min_face_size = int(getattr(config, "face_min_size", 24))
+        self.min_embedding_norm = float(getattr(config, "face_min_embedding_norm", 0.0))
         self.inference_threads = int(getattr(config, "face_inference_threads", 2))
         self.provider_preference = getattr(config, "face_provider", "auto")
         self._metadata = None
@@ -84,6 +89,13 @@ class Engine:
         self._detector = self._recognizer = None
         self.detection_size = 640
         self.multi_scale = False  # when True, detect at 320+640+960 and NMS-merge
+
+    def detector_file(self) -> str:
+        """The RetinaFace model to load: the configured file, or any retinaface*.onnx in the folder."""
+        if (self.model_dir / self.detector_choice).is_file():
+            return self.detector_choice
+        retina = sorted(p.name for p in self.model_dir.glob("retinaface*.onnx") if p.is_file())
+        return retina[0] if retina else self.detector_choice
 
     def status(self):
         try:
@@ -97,7 +109,8 @@ class Engine:
                 "provider": self._provider,
                 "provider_label": _provider_label(self._provider),
                 "available_providers": available,
-                "model": "buffalo_l",
+                "model": f"buffalo_l/{self.recognizer_file}",
+                "detector": f"buffalo_l/{self.detector_file()}",
                 "error": self._error,
                 "detection_threshold": self.detection_threshold,
                 "min_face_size": self.min_face_size,
@@ -125,17 +138,25 @@ class Engine:
             with self._status_lock:
                 self._state, self._error = "loading", None
             try:
-                files = [self.model_dir / "det_10g.onnx", self.model_dir / "w600k_r50.onnx"]
+                files = [self.model_dir / self.detector_file(), self.model_dir / self.recognizer_file]
                 missing = [str(p) for p in files if not p.is_file() or not p.stat().st_size]
                 if missing:
                     raise FileNotFoundError(
-                        "Install buffalo_l locally. Missing: " + ", ".join(missing)
+                        "Put the RetinaFace detector and the face recognition model in "
+                        + str(self.model_dir) + ". Missing: " + ", ".join(missing)
                         + ". Automatic model downloads are disabled."
                     )
                 import onnxruntime as ort
                 # InsightFace imports Albumentations; disable its online version check too.
                 os.environ["NO_ALBUMENTATIONS_UPDATE"] = "1"
-                from insightface.model_zoo import get_model
+                captured_out, captured_err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
+                    from insightface.model_zoo import get_model
+                for msg in (captured_out.getvalue().strip(), captured_err.getvalue().strip()):
+                    if msg:
+                        logger.debug("insightface import output: %s", msg)
+
+                from .retinaface import RetinaFaceDetector
 
                 ort.disable_telemetry_events()
                 available = ort.get_available_providers()
@@ -177,26 +198,31 @@ class Engine:
                         providers = [provider] + (
                             ["CPUExecutionProvider"] if provider != "CPUExecutionProvider" else []
                         )
-                        detector, recognizer = [
-                            get_model(
-                                str(p.resolve()),
+                        # Faces are found by RetinaFace only; InsightFace loads just the recognition model.
+                        captured_out, captured_err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(captured_out), contextlib.redirect_stderr(captured_err):
+                            detector = RetinaFaceDetector(files[0].resolve(), providers=providers, sess_options=options,
+                                                          cache_dir=self.data_dir / "model_cache")
+                            recognizer = get_model(
+                                str(files[1].resolve()),
                                 download=False,
                                 providers=providers,
                                 sess_options=options,
                             )
-                            for p in files
-                        ]
-                        if detector is None or recognizer is None:
-                            raise RuntimeError("Unrecognized buffalo_l ONNX models")
-                        if detector.taskname != "detection" or recognizer.taskname != "recognition":
-                            raise RuntimeError("Incorrect detection/recognition model files")
-                        ctx = -1 if provider == "CPUExecutionProvider" else 0
-                        detector.prepare(
-                            ctx_id=ctx,
-                            input_size=(self.detection_size,) * 2,
-                            det_thresh=self.detection_threshold,
-                        )
-                        recognizer.prepare(ctx_id=ctx)
+                            if recognizer is None:
+                                raise RuntimeError(f"Unrecognized face recognition model: {files[1].name}")
+                            if detector.taskname != "detection" or recognizer.taskname != "recognition":
+                                raise RuntimeError("Incorrect detection/recognition model files")
+                            ctx = -1 if provider == "CPUExecutionProvider" else 0
+                            detector.prepare(
+                                ctx_id=ctx,
+                                input_size=(self.detection_size,) * 2,
+                                det_thresh=self.detection_threshold,
+                            )
+                            recognizer.prepare(ctx_id=ctx)
+                        for msg in (captured_out.getvalue().strip(), captured_err.getvalue().strip()):
+                            if msg:
+                                logger.debug("model init output (%s): %s", provider, msg)
                         actual = [
                             model.session.get_providers()[0]
                             for model in (detector, recognizer)
@@ -256,7 +282,7 @@ class Engine:
             with path.open("rb") as source:
                 return hashlib.file_digest(source, "sha256").hexdigest()
         embedding = {
-            "model": "buffalo_l/w600k_r50.onnx", "sha256": digest(files[1]),
+            "model": f"buffalo_l/{self.recognizer_file}", "sha256": digest(files[1]),
             "dimension": dimension, "alignment": "insightface-five-point-norm_crop",
             "input_size": list(recognizer.input_size), "input_mean": float(recognizer.input_mean),
             "input_std": float(recognizer.input_std), "channel_order": "RGB",
@@ -282,7 +308,7 @@ class Engine:
             os.replace(tmp, path)
         self._metadata = {
             "embedding": embedding,
-            "detector": {"model": "buffalo_l/det_10g.onnx", "implementation": type(detector).__name__,
+            "detector": {"model": f"buffalo_l/{files[0].name}", "implementation": type(detector).__name__,
                          "sha256": digest(files[0])},
             "index_version": 2,
         }
@@ -405,6 +431,8 @@ class Engine:
                         "bbox": bbox,
                         "detection": det,
                         "quality": quality,
+                        "sharpness": face_sharpness(image, bbox),
+                        "pose": face_pose(kps),
                         "_kps": kps,
                         "_box4": box[:4],
                     }
@@ -418,7 +446,12 @@ class Engine:
                 face = Face(bbox=box4, kps=kps, det_score=detection["detection"])
                 try:
                     self._recognizer.get(image, face)
+                    if float(np.linalg.norm(face.embedding)) < self.min_embedding_norm:
+                        continue  # not face-like enough for the recognizer: skin, hands, fabric, background
                     detection["embedding"] = normalize(face.embedding)
+                    # How strongly the recognizer responded: low = a face it cannot really identify
+                    # (blur, odd angle, occlusion). Comparable within one model only.
+                    detection["embedding_norm"] = float(np.linalg.norm(face.embedding))
                 except (ValueError, np.linalg.LinAlgError):
                     # A bad detection must not discard usable faces in the same photo.
                     logger.warning("Skipped unusable aligned face crop", exc_info=True)

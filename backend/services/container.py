@@ -7,6 +7,9 @@ container so tests can build an isolated app against a temporary data dir.
 from __future__ import annotations
 
 import logging
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +44,13 @@ logger = logging.getLogger(__name__)
 
 class Services:
     def __init__(self, config: Config, engine: Optional[Engine] = None):
+        self._closed = False
+        self._stores_closed = False
+        self._close_lock = threading.Lock()
+        self._confidence_lock = threading.Lock()
+        self._confidence_running = threading.Lock()
+        self._confidence_timer: threading.Timer | None = None
+        self._confidence_again = False
         config.prepare()
         self.config = config
         self.config_warnings = config.validate_runtime()
@@ -73,7 +83,7 @@ class Services:
         self.libraries = LibraryManager(self)
         self.keyframe_encoder = None  # tests may inject an image+text encoder
         self.extra_embedders: dict = {}  # model key -> embedder (tests)
-        self.jobs = JobManager(self.db)
+        self.jobs = JobManager(self.db, scope=lambda: bind_services(self))
         register_handlers(self)
         self.watcher = LibraryWatcher(self)
         self.models.start()
@@ -118,7 +128,9 @@ class Services:
     def _make_worker(self) -> Worker:
         worker = Worker(self.db, self.config, self.engine, self.store, self.cluster)
         worker.on_indexed = self.on_media_indexed
-        worker.on_finished = lambda status: self.after_indexing() if status == "completed" else None
+        # A stopped scan still leaves its faces needing people.
+        worker.on_batch = self.schedule_people
+        worker.on_finished = lambda status: self.after_indexing() if status == "completed" else self.schedule_people()
         return worker
 
     def start_background(self) -> None:
@@ -129,20 +141,83 @@ class Services:
         self.schedule_embedding_backfill()
         self.libraries.start()
         self.storage.resume_upgrade()
+        from .ocr import reconcile_ocr
+        reconcile_ocr(self.config.data_dir)
+        try:
+            from ..media_removal import tidy_people
+            tidy_people(self.db, self.cluster)   # leftovers of earlier permanent deletes
+        except Exception:
+            logger.exception("people tidy-up failed")
+
+        def covers():
+            try:
+                from ..media_removal import refresh_covers_once
+                if refresh_covers_once(self.db, self.cluster):
+                    logger.info("person covers recomputed")
+            except Exception:
+                logger.exception("cover refresh failed")
+        threading.Thread(target=covers, name="cover-refresh", daemon=True).start()
+        self.schedule_confidence(delay=5.0)
         self.schedule_metadata_backfill()
+        self.schedule_people()
         self.schedule_quality()
         self.schedule_events()
         self.schedule_video()
 
     def after_indexing(self) -> None:
+        self.schedule_people()
         self.schedule_auto_identity()
         self.schedule_embedding_backfill()
         self.schedule_quality()
         self.schedule_events()
         self.schedule_video()
 
+    def schedule_confidence(self, delay: float = 3.0) -> None:
+        """Recompute which suggestions are confident a few seconds after the last change (debounced)."""
+        with self._confidence_lock:
+            if self._closed:
+                return
+            if self._confidence_timer is not None:
+                self._confidence_timer.cancel()
+
+            def run():
+                with self._confidence_lock:
+                    if self._closed or self._confidence_timer is not scheduled:
+                        return
+                    if not self._confidence_running.acquire(blocking=False):
+                        self._confidence_again = True
+                        return
+                    self._confidence_again = False
+                try:
+                    from ..review_confidence import compute
+                    with self.db.connect() as conn:
+                        result = compute(conn, self.config.data_dir)
+                    logger.info("review confidence: %s", result)
+                    if not self._closed:
+                        confirmed = self.library.auto_confirm_confident()
+                        if confirmed.get("confirmed"):
+                            logger.info("auto-confirmed: %s", confirmed)
+                except Exception:
+                    logger.exception("review confidence failed")
+                finally:
+                    self._confidence_running.release()
+                if self._confidence_again:
+                    self.schedule_confidence(delay)
+
+            scheduled = threading.Timer(delay, run)
+            scheduled.daemon = True
+            self._confidence_timer = scheduled
+            scheduled.start()
+
+    def schedule_people(self) -> None:
+        """Place faces that have no person yet (new from a scan) into people, all together."""
+        if self.db.one("SELECT 1 AS x FROM faces f JOIN media m ON m.id=f.media_id WHERE f.person_id IS NULL "
+                       "AND f.deleted_at IS NULL AND f.review_state='unreviewed' AND m.deleted_at IS NULL "
+                       "AND f.id > ? LIMIT 1", (int(self.db.settings().get("people_watermark") or 0),)):
+            self.jobs.enqueue("find_people", {}, priority=PRIORITY["normal"] + 5, dedupe_key="find_people")
+
     def schedule_auto_identity(self) -> None:
-        if self.db.settings().get("auto_identity", True):
+        if self.db.settings().get("auto_identity", False):
             self.jobs.enqueue("auto_identity", {}, priority=PRIORITY["normal"] + 10, dedupe_key="auto_identity")
 
     def schedule_video(self) -> None:
@@ -174,7 +249,13 @@ class Services:
 
     def schedule_embedding_backfill(self) -> None:
         for space in self.embedding_spaces_for_backfill():
-            if self.embedder_for(space.key) is not None and space.pending(1):
+            if self.embedder_for(space.key) is None:
+                continue
+            try:
+                space.retry_unreachable()      # files skipped while a drive was disconnected
+            except Exception:
+                pass
+            if space.pending(1):
                 self.jobs.enqueue("embed_backfill", {}, priority=PRIORITY["background"], dedupe_key="embed_backfill")
                 return
 
@@ -221,21 +302,46 @@ class Services:
         self.ingest_worker = Worker(self.db, self.config, self.engine, self.store, self.cluster)
         self.ingest_worker.on_indexed = self.on_media_indexed
 
-    def close(self) -> None:
-        self.watcher.stop()
-        self.jobs.stop()
-        self.video.close()
-        self.assistant.close()
-        self.libraries.stop()
-        self.worker.shutdown(timeout=5)
-        for closer in (self.store.close, self.vectors.close, self.models.close):
-            try:
-                closer()
-            except Exception:
-                pass
+    def close(self, *, timeout: float = 5.0) -> bool:
+        with self._close_lock:
+            with self._confidence_lock:
+                if self._stores_closed:
+                    return True
+                self._closed = True
+                if self._confidence_timer is not None:
+                    self._confidence_timer.cancel()
+                self._confidence_timer = None
+            self.watcher.stop()
+            self.libraries.stop()
+            confidence_stopped = self._confidence_running.acquire(timeout=timeout)
+            if confidence_stopped:
+                self._confidence_running.release()
+            queue_stopped = self.jobs.stop(timeout=timeout)
+            worker_stopped = self.worker.shutdown(timeout=timeout)
+            if not (confidence_stopped and queue_stopped and worker_stopped):
+                logger.warning("Background work did not drain. Keeping storage open until shutdown is retried.")
+                return False
+            for closer in (self.video.close, self.assistant.close, self.store.close,
+                           self.vectors.close, self.models.close):
+                try:
+                    closer()
+                except Exception:
+                    logger.exception("Service cleanup failed")
+            self._stores_closed = True
+            return True
 
 
 _current: Optional[Services] = None
+_bound_services: ContextVar[Services | None] = ContextVar("bound_services", default=None)
+
+
+@contextmanager
+def bind_services(services: Services):
+    token = _bound_services.set(services)
+    try:
+        yield
+    finally:
+        _bound_services.reset(token)
 
 
 def set_current(services: Services) -> None:
@@ -244,6 +350,7 @@ def set_current(services: Services) -> None:
 
 
 def current() -> Services:
-    if _current is None:
+    services = _bound_services.get() or _current
+    if services is None:
         raise RuntimeError("Services not initialised; call create_app() first")
-    return _current
+    return services

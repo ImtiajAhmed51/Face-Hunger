@@ -10,6 +10,8 @@ through routers, jobs it enqueues and background threads that copy the id.
 from __future__ import annotations
 
 import contextvars
+import errno
+import io
 import json
 import logging
 import sys
@@ -17,6 +19,40 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+_IGNORED_STDIO_ERRNOS = frozenset({errno.EIO, errno.EPIPE, errno.EBADF})
+
+
+class _ResilientStream:
+    """Wrap stdout/stderr so writes to a detached terminal do not raise EIO/EPIPE/EBADF."""
+
+    def __init__(self, stream: io.TextIOBase | object):
+        self._stream = stream
+
+    def write(self, data: str) -> int:
+        try:
+            return self._stream.write(data)
+        except OSError as exc:
+            if exc.errno in _IGNORED_STDIO_ERRNOS:
+                return len(data)
+            raise
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except OSError as exc:
+            if exc.errno not in _IGNORED_STDIO_ERRNOS:
+                raise
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def install_resilient_stdio() -> None:
+    """Protect background/detached runs against EIO/EPIPE when stdout/stderr PTY detaches."""
+    if sys.stdout is not None and not isinstance(sys.stdout, _ResilientStream):
+        sys.stdout = _ResilientStream(sys.stdout)  # type: ignore[assignment]
+    if sys.stderr is not None and not isinstance(sys.stderr, _ResilientStream):
+        sys.stderr = _ResilientStream(sys.stderr)  # type: ignore[assignment]
 
 request_id: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
 

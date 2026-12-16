@@ -1,5 +1,11 @@
 /** Pure layout math for virtualized grids (unit tested). */
 
+export const MEDIA_GRID_GAP = 4;
+
+export function compactMediaColumns(width: number, desktop: boolean) {
+  return desktop ? 6 : width >= 680 ? 5 : width >= 460 ? 4 : 3;
+}
+
 export interface GridGeometry {
   columns: number;
   cellWidth: number;

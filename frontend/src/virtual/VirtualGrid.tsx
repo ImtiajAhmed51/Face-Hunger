@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
-import { gridGeometry, moveIndex } from './geometry';
+import { compactMediaColumns, gridGeometry, moveIndex } from './geometry';
 
 export interface VirtualGridProps<T> {
   count: number;
@@ -10,6 +10,7 @@ export interface VirtualGridProps<T> {
   onRange?: (start: number, end: number) => void;
   label: string;
   minCell?: number;
+  compact?: boolean;
   gap?: number;
   /** Cell height = width * aspect + extra (caption). */
   aspect?: number;
@@ -33,11 +34,12 @@ export interface VirtualGridProps<T> {
  * Delete. Only the rows in view (+overscan) exist in the DOM.
  */
 export function VirtualGrid<T>({
-  count, getItem, renderCell, onRange, label, minCell = 180, gap = 14, aspect = 1, extra = 0, className = '',
+  count, getItem, renderCell, onRange, label, compact = false, minCell = 180, gap = 14, aspect = 1, extra = 0, className = '',
   onOpen, onToggle, onSelectAll, onEscape, onDelete, initialRows = 3, minColumns = 1,
 }: VirtualGridProps<T>) {
   const ref = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
+  const [desktop, setDesktop] = useState(false);
   const [offset, setOffset] = useState(0);
   const [active, setActive] = useState(0);
   const focusAfterScroll = useRef<number | null>(null);
@@ -46,6 +48,7 @@ export function VirtualGrid<T>({
     const node = ref.current;
     if (!node) return;
     const measure = () => {
+      if (compact) setDesktop(window.innerWidth >= 1024);
       setWidth(node.clientWidth);
       setOffset(node.getBoundingClientRect().top + window.scrollY);
     };
@@ -53,9 +56,11 @@ export function VirtualGrid<T>({
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, []);
+  }, [compact]);
 
-  const geometry = gridGeometry(width || minCell * 4 + gap * 3, count, minCell, gap, aspect, extra, minColumns);
+  const columns = compact && width ? compactMediaColumns(width, desktop) : minColumns;
+  const tileWidth = compact && width ? (width - gap * (columns - 1)) / columns : minCell;
+  const geometry = gridGeometry(width || minCell * 4 + gap * 3, count, tileWidth, gap, aspect, extra, columns);
   const virtualizer = useWindowVirtualizer({
     count: geometry.rows,
     estimateSize: () => geometry.rowHeight,

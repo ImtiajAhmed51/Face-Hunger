@@ -59,15 +59,22 @@ export interface Face {
   id: number;
   media_id: number;
   person_id: number | null;
+  person_named?: boolean;
+  person_face_id?: number | null;
   display_name: string;
   bbox: [number, number, number, number];
   timestamp: number | null;
+  track_id?: number | null;
   detection: number;
   similarity: number | null;
   confidence_label: string;
   review_state: "confirmed" | "unreviewed" | "rejected";
   deleted_at: string | null;
   excluded: boolean;
+  /** Review queue only: the media it is in. */
+  media_kind?: "photo" | "video";
+  captured_at?: string | null;
+  media_duration?: number | null;
 }
 export interface MediaDetail extends Media {
   faces: Face[];
@@ -82,7 +89,7 @@ export interface Engine {
   state: "unloaded" | "loading" | "ready" | "error";
   provider: string | null;
   available_providers: string[];
-  model: "buffalo_l";
+  model: string;
   error: string | null;
 }
 export interface Job {
@@ -111,7 +118,8 @@ export interface Job {
   priority?: number;
   progress?: Record<string, unknown>;
   payload?: Record<string, unknown>;
-  extra?: { discovered?: number; current_folder?: string; mode?: string; mb_per_s?: number; eta_seconds?: number | null } | null;
+  extra?: { errors?: { path: string; reason: string }[]; discovered?: number; current_folder?: string; mode?: string; mb_per_s?: number; eta_seconds?: number | null;
+    eta_photo_seconds?: number; eta_video_seconds?: number; eta_photos_left?: number; eta_videos_left?: number; eta_estimated?: boolean } | null;
 }
 export interface SoftOriginal {
   media_id: number;
@@ -193,6 +201,8 @@ export interface Library {
 export type Theme = "light" | "dark" | "system";
 export interface Settings {
   adaptive_video?: boolean;
+  video_min_sharpness?: number;
+  video_min_face_px?: number;
   matching_threshold: number;
   review_threshold: number;
   detection_size: 320 | 640 | 960;
@@ -224,6 +234,9 @@ export interface MediaFilters {
   favorite?: boolean;
   sort?: "date" | "indexed" | "size_desc" | "size_asc" | "name" | "best" | "";
   q?: string;
+  /** Clear faces in the picture (search only). */
+  faces_min?: number | null;
+  faces_max?: number | null;
 }
 export interface ParsedSearch {
   people: number[];
@@ -235,11 +248,25 @@ export interface ParsedSearch {
   /** Words left for content (SigLIP) search, and whether that model is installed. */
   text?: string;
   embedding_query?: { text: string; model: string | null; available: boolean };
+  exclude_people?: number[];
+  faces_min?: number | null;
+  faces_max?: number | null;
+  /** The interpretation, as chips (labels include people's names). */
+  understood_as?: { key: string; type: string; label: string; id?: number }[];
+  notes?: string[];
 }
 
 export interface SearchSignal { rank: number; similarity: number }
+/** Why a search result matched. */
+export interface SearchWhy {
+  faces: number;
+  people?: { id: number; name: string }[];
+  date?: { value: string | null; source: string | null; reliable: boolean };
+  visual_rank?: Partial<Record<'text' | 'similar_media' | 'similar_face', number>>;
+}
 export interface HybridMedia extends Media {
   score?: number;
+  why?: SearchWhy;
   signals?: Partial<Record<'text' | 'similar_media' | 'similar_face' | 'recency', SearchSignal>>;
 }
 export interface HybridQuery {
@@ -256,6 +283,8 @@ export interface HybridQuery {
   expansions?: string[];
   name?: string;
   deleted?: boolean;
+  faces_min?: number;
+  faces_max?: number;
   weights?: Partial<Record<'text' | 'similar_media' | 'similar_face' | 'recency', number>>;
   page?: number;
   limit?: number;
@@ -272,6 +301,7 @@ export interface SavedSearch {
   created_at: string;
   last_run_at: string | null;
   run_count: number;
+  is_collection?: boolean;
 }
 
 export interface QualityReport {

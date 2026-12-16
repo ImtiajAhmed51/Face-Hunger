@@ -14,13 +14,12 @@
       border-color 240ms var(--ease-soft),
       transform 240ms var(--ease-spring);
   }
-  .natural-search:focus-within {
+  .natural-search:has(:focus-visible:not(:where([data-pointer-focus] *))) {
     border-color: color-mix(in srgb, var(--teal) 60%, var(--line));
     box-shadow:
       var(--inset),
       0 0 0 4px color-mix(in srgb, var(--teal) 14%, transparent),
       0 8px 28px -10px color-mix(in srgb, var(--teal) 30%, transparent);
-    transform: translateY(-1px);
   }
   .natural-search > svg {
     color: var(--teal);
@@ -36,7 +35,7 @@
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
-  .natural-search input:focus-visible {
+  .natural-search input:focus-visible:not(:where([data-pointer-focus] *)) {
     outline: none;
   }
   .natural-search .button {
@@ -273,7 +272,7 @@
       transform 200ms var(--ease-spring);
   }
   .review-filmstrip button:hover {
-    transform: translateY(-2px);
+    border-color: color-mix(in srgb, var(--teal) 55%, transparent);
   }
   .review-filmstrip button[aria-pressed="true"] {
     border-color: var(--teal);
@@ -300,7 +299,7 @@
   .cleanup-summary > *:hover {
     background: var(--hover);
   }
-  .cleanup-summary > *:focus-visible {
+  .cleanup-summary > *:focus-visible:not(:where([data-pointer-focus] *)) {
     outline-offset: -4px;
   }
   .cleanup-summary span {
@@ -484,6 +483,30 @@
   .job-stats > span:first-child {
     color: var(--teal);
   }
+  .job-eta {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 12px;
+  }
+  .job-eta-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .job-eta-main svg {
+    color: var(--teal);
+  }
+  .job-eta-main .muted,
+  .job-eta-parts {
+    font-weight: 400;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
   .current-file {
     font-family: ui-monospace, monospace;
     font-size: var(--text-xs);
@@ -639,17 +662,6 @@
     color: var(--muted);
     overflow-wrap: anywhere;
   }
-  .allowed-roots {
-    background: var(--soft);
-    padding: 14px;
-    border-radius: var(--radius-md);
-    font-size: var(--text-xs);
-  }
-  .allowed-roots code {
-    display: block;
-    margin-top: 6px;
-    overflow-wrap: anywhere;
-  }
   .reconcile-row {
     display: flex;
     align-items: center;
@@ -768,7 +780,6 @@
   }
   .theme-option:hover {
     background: var(--hover);
-    transform: translateY(-2px);
     box-shadow: 0 8px 20px -10px color-mix(in srgb, #1a2b48 25%, transparent);
   }
   .theme-option.active {

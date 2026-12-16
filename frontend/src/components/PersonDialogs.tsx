@@ -2,11 +2,12 @@ import { Button } from "@/components/primitives/button";
 import { useState } from "react";
 import { mutate } from "../api";
 import { useAction, useApp } from "../context";
-import { refreshData, useResource } from "../hooks";
+import { refreshData } from "../hooks";
 import { undoAudit, type Audited } from "../audit";
 import type { Person } from "../types";
-import { Dialog, ErrorNotice, Thumbnail } from "./ui";
+import { Dialog, ErrorNotice, GallerySkeleton } from "./ui";
 import { PersonPicker } from "./PersonPicker";
+import { MergePreviewPanel, useMergePreview } from "./MergePreview";
 
 export function RenameDialog({
   person,
@@ -17,6 +18,7 @@ export function RenameDialog({
 }) {
   const [name, setName] = useState(person.name ?? "");
   const action = useAction();
+  const { pushUndo } = useApp();
   return (
     <Dialog
       open
@@ -27,14 +29,20 @@ export function RenameDialog({
       <form
         onSubmit={async (event) => {
           event.preventDefault();
+          let audit = 0;
           if (
             await action.run(
-              () =>
-                mutate(`/people/${person.id}`, { name: name.trim() }, "PATCH"),
+              async () => {
+                const res = await mutate<Audited>(`/people/${person.id}`, { name: name.trim() }, "PATCH");
+                audit = res.audit_id;
+              },
               "Person renamed.",
             )
-          )
+          ) {
+            if (audit) pushUndo(`Renamed to ${name.trim() || person.display_name}`, undoAudit(audit));
+            refreshData();
             onClose();
+          }
         }}
       >
         <div className="dialog-body">
@@ -44,38 +52,22 @@ export function RenameDialog({
               autoFocus
               value={name}
               onChange={(event) => setName(event.target.value)}
-              maxLength={200}
-              placeholder="Enter a name"
+              placeholder="e.g. Anik"
             />
           </label>
-          <p className="muted">
-            Leave blank to return to an unnamed person. Names stay in your local
-            library.
-          </p>
           <ErrorNotice error={action.error} />
         </div>
         <div className="dialog-footer">
-          <Button
-            className="button"
-            type="button"
-            onClick={onClose}
-            disabled={action.busy}
-          >
+          <Button type="button" className="button" disabled={action.busy} onClick={onClose}>
             Cancel
           </Button>
-          <Button className="button primary" disabled={action.busy}>
+          <Button type="submit" className="button primary" disabled={action.busy}>
             {action.busy ? "Saving..." : "Save name"}
           </Button>
         </div>
       </form>
     </Dialog>
   );
-}
-interface MergePreview {
-  similarity: number | null;
-  confidence: "high" | "medium" | "low" | null;
-  least_similar: { face_id: number; similarity: number }[];
-  face_count: number;
 }
 
 export function MergeDialog({
@@ -85,94 +77,67 @@ export function MergeDialog({
 }: {
   person: Person;
   onClose: () => void;
-  onMerged: (id: number) => void;
+  onMerged: (targetId: number) => void;
 }) {
   const [target, setTarget] = useState<Person | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+  const preview = useMergePreview(person.id, target?.id ?? null);
   const action = useAction();
   const { pushUndo } = useApp();
-  const preview = useResource<MergePreview>(target ? `/people/${person.id}/merge-preview?target_id=${target.id}` : null);
+  const ready = !!target && !!preview.data && (!preview.data.requires_acknowledgement || acknowledged);
+
   return (
     <Dialog
       open
       onClose={onClose}
-      title={`Merge ${person.display_name}`}
+      title={`Merge ${person.display_name} into another person`}
       busy={action.busy}
     >
-      <form
-        onSubmit={async (event) => {
-          event.preventDefault();
-          if (!target) return;
-          if (
-            await action.run(
-              async () => {
-                const result = await mutate<Audited>(`/people/${person.id}/merge`, { target_id: target.id });
-                pushUndo(`Merged ${person.display_name} into ${target.display_name}`, undoAudit(result.audit_id));
-              },
-              undefined,
-              false,
-            )
-          ) {
-            onClose();
-            onMerged(target.id);
-            refreshData({ removedPrefix: `/people/${person.id}` });
-          }
-        }}
-      >
-        <div className="dialog-body">
-          <p>
-            All faces from <strong>{person.display_name}</strong> will move to
-            the person you choose. The destination's name is kept. You can undo
-            the merge from the notification, with Ctrl/⌘+Z, or later in Health → Activity.
-          </p>
-          {target && (
-            <div className="chosen-person">
-              <span>Merge into</span>
-              <strong>{target.display_name}</strong>
-            </div>
-          )}
-          {target && preview.data && (
-            <div className={`merge-confidence tone-${preview.data.confidence ?? "unknown"}`} role="status">
-              <strong>
-                {preview.data.similarity === null
-                  ? "No face data to compare"
-                  : `${preview.data.confidence === "high" ? "Very likely" : preview.data.confidence === "medium" ? "Possibly" : "Unlikely"} the same person · ${Math.round(preview.data.similarity * 100)}% similar`}
-              </strong>
-              {preview.data.least_similar.length > 0 && (
-                <>
-                  <span className="small-text muted">Least similar faces of {person.display_name}: check these before merging</span>
-                  <div className="merge-check-faces">
-                    {preview.data.least_similar.slice(0, 8).map((face) => (
-                      <figure key={face.face_id}>
-                        <Thumbnail src={`/api/faces/${face.face_id}/thumbnail`} alt="" icon="people" />
-                        <figcaption>{Math.round(face.similarity * 100)}%</figcaption>
-                      </figure>
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-          <PersonPicker
-            onSelect={setTarget}
-            excluded={[person.id]}
-            label="Destination person"
+      <div className="dialog-body">
+        <PersonPicker
+          excluded={[person.id]}
+          label="Merge into"
+          onSelect={(picked) => {
+            setTarget(picked);
+            setAcknowledged(false);
+          }}
+        />
+        {target && preview.loading && <GallerySkeleton label="Comparing faces" />}
+        <ErrorNotice error={preview.error || action.error} retry={preview.error ? preview.reload : undefined} />
+        {target && preview.data && (
+          <MergePreviewPanel
+            data={preview.data}
+            acknowledged={acknowledged}
+            onAcknowledge={setAcknowledged}
           />
-          <ErrorNotice error={action.error} />
-        </div>
-        <div className="dialog-footer">
-          <Button
-            type="button"
-            className="button"
-            onClick={onClose}
-            disabled={action.busy}
-          >
-            Cancel
-          </Button>
-          <Button className="button primary" disabled={!target || action.busy}>
-            {action.busy ? "Merging..." : "Merge people"}
-          </Button>
-        </div>
-      </form>
+        )}
+      </div>
+      <div className="dialog-footer">
+        <Button type="button" className="button" disabled={action.busy} onClick={onClose}>
+          Cancel
+        </Button>
+        <Button
+          className="button primary"
+          disabled={!ready || action.busy}
+          onClick={() =>
+            target &&
+            void action.run(async () => {
+              const res = await mutate<Audited>(`/people/${person.id}/merge`, {
+                target_id: target.id,
+                acknowledge_conflicts: acknowledged,
+              });
+              if (res.audit_id) {
+                pushUndo(`Merged ${person.display_name} into ${target.display_name}`, undoAudit(res.audit_id));
+              }
+              refreshData();
+              onClose();
+              onMerged(target.id);
+            }, "Merged.")
+          }
+        >
+          {action.busy ? "Merging..." : target ? `Merge into ${target.display_name}` : "Choose a person"}
+        </Button>
+      </div>
     </Dialog>
   );
 }

@@ -333,6 +333,97 @@ def _m18_vector_changes(conn: sqlite3.Connection) -> None:
                 BEGIN INSERT INTO vector_changes(model_key,vector_key) VALUES ({model_expr},{reference}.{key}); END""")
 
 
+def _m19_assistant_dismissals(conn: sqlite3.Connection) -> None:
+    """Things you told the assistants not to show again: an unknown face group ("not a recurring
+    person": kind 'unknown_face', one row per face) or a person to name later (kind 'naming_skip').
+    UI hints only: no face, person or decision depends on it. Reversible with ``down_19``."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS assistant_dismissals (
+          kind TEXT NOT NULL CHECK(kind IN ('unknown_face','naming_skip')),
+          item_id INTEGER NOT NULL,
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          PRIMARY KEY(kind, item_id)
+        )""")
+
+
+def down_19(conn: sqlite3.Connection) -> None:
+    """Undo v19: the table only holds UI hints, so dropping it restores the v18 schema exactly."""
+    conn.execute("DROP TABLE IF EXISTS assistant_dismissals")
+    conn.execute("DELETE FROM schema_migrations WHERE version=19")
+    conn.execute("PRAGMA user_version=18")
+
+
+DOWN = {19: down_19}
+
+
+def _m20_album_generation(conn: sqlite3.Connection) -> None:
+    if "generation" not in {row[1] for row in conn.execute("PRAGMA table_info(albums)")}:
+        conn.execute("ALTER TABLE albums ADD COLUMN generation TEXT")
+    conn.execute("UPDATE albums SET generation=lower(hex(randomblob(16))) WHERE generation IS NULL")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS albums_assign_generation AFTER INSERT ON albums
+                    WHEN NEW.generation IS NULL BEGIN
+                      UPDATE albums SET generation=lower(hex(randomblob(16))) WHERE id=NEW.id;
+                    END""")
+
+
+def _m21_lan_sessions(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS lan_sessions (
+        token_hash TEXT PRIMARY KEY, role TEXT NOT NULL CHECK(role IN ('admin', 'guest')),
+        expires_at INTEGER NOT NULL, last_seen INTEGER NOT NULL, epoch TEXT NOT NULL
+    )""")
+
+
+def _m22_lan_attempts(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS lan_attempts (
+        client_ip TEXT NOT NULL, failed_at INTEGER NOT NULL
+    )""")
+
+
+def _m23_media_text_generation(conn: sqlite3.Connection) -> None:
+    if "text_generation" not in {row[1] for row in conn.execute("PRAGMA table_info(media)")}:
+        conn.execute("ALTER TABLE media ADD COLUMN text_generation TEXT")
+    conn.execute("UPDATE media SET text_generation=lower(hex(randomblob(16))) WHERE text_generation IS NULL")
+    conn.executescript("""
+        CREATE TRIGGER IF NOT EXISTS media_assign_text_generation AFTER INSERT ON media BEGIN
+          UPDATE media SET text_generation=lower(hex(randomblob(16))) WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS media_refresh_text_generation
+        AFTER UPDATE OF path, mtime_ns, size, content_hash ON media
+        WHEN OLD.path IS NOT NEW.path OR OLD.mtime_ns IS NOT NEW.mtime_ns
+          OR OLD.size IS NOT NEW.size OR OLD.content_hash IS NOT NEW.content_hash BEGIN
+          UPDATE media SET text_generation=lower(hex(randomblob(16))) WHERE id=NEW.id;
+          DELETE FROM media_captions WHERE media_id=OLD.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS media_captions_remove_fts AFTER DELETE ON media_captions BEGIN
+          DELETE FROM caption_fts WHERE rowid=OLD.media_id;
+        END;
+    """)
+    conn.execute("DELETE FROM caption_fts WHERE NOT EXISTS (SELECT 1 FROM media_captions c WHERE c.media_id=caption_fts.rowid)")
+
+
+def _m24_gallery_date_order(conn):
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS media_gallery_date
+        ON media(deleted_at, COALESCE(captured_at, indexed_at) DESC, id DESC)
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS media_gallery_kind_date
+        ON media(kind, deleted_at, COALESCE(captured_at, indexed_at) DESC, id DESC)
+    """)
+
+
+def _m25_lan_viewers(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS lan_viewers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        access_hash TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL
+    )""")
+    if "viewer_id" not in {row[1] for row in conn.execute("PRAGMA table_info(lan_sessions)")}:
+        conn.execute("ALTER TABLE lan_sessions ADD COLUMN viewer_id INTEGER REFERENCES lan_viewers(id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS lan_sessions_viewer ON lan_sessions(viewer_id)")
+
+
 MIGRATIONS = [
     (6, "embedding_stores", _m6_embedding_stores),
     (7, "saved_searches", _m7_saved_searches),
@@ -347,6 +438,13 @@ MIGRATIONS = [
     (16, "plugins", _m16_plugins),
     (17, "network_libraries", _m17_network_libraries),
     (18, "vector_changes", _m18_vector_changes),
+    (19, "assistant_dismissals", _m19_assistant_dismissals),
+    (20, "album_generation", _m20_album_generation),
+    (21, "lan_sessions", _m21_lan_sessions),
+    (22, "lan_attempts", _m22_lan_attempts),
+    (23, "media_text_generation", _m23_media_text_generation),
+    (24, "gallery_date_order", _m24_gallery_date_order),
+    (25, "lan_viewers", _m25_lan_viewers),
 ]
 LATEST = MIGRATIONS[-1][0]
 
@@ -368,20 +466,29 @@ def backup_database(conn: sqlite3.Connection, db_path: Path, label: str) -> Path
     return target
 
 
-def run(conn: sqlite3.Connection, db_path: Path, had_data: bool) -> list[str]:
+def _pending(conn: sqlite3.Connection):
+    table_exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone()
+    done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")} if table_exists else set()
+    return [migration for migration in MIGRATIONS if migration[0] not in done]
+
+
+def backup_before_upgrade(conn: sqlite3.Connection, db_path: Path) -> None:
+    todo = _pending(conn)
+    if todo:
+        path = backup_database(conn, db_path, f"pre-v{todo[0][0]}")
+        logger.info("Database backed up to %s before migrating to v%s", path, todo[-1][0])
+
+
+def run(conn: sqlite3.Connection) -> list[str]:
     """Apply pending migrations. Returns the names applied."""
+    todo = _pending(conn)
     conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
         version INTEGER PRIMARY KEY, name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
-    done = {r[0] for r in conn.execute("SELECT version FROM schema_migrations")}
-    todo = [m for m in MIGRATIONS if m[0] not in done]
     if not todo:
-        conn.execute(f"PRAGMA user_version={int(max(done))}")
         return []
-    if had_data:
-        conn.commit()
-        path = backup_database(conn, db_path, f"pre-v{todo[0][0]}")
-        logger.info("Database backed up to %s before migrating to v%s", path, todo[-1][0])
     applied = []
     for version, name, fn in todo:
         fn(conn)

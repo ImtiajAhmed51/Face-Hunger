@@ -78,7 +78,7 @@ def autotune(db, cluster=None) -> Optional[dict]:
 
     with db.connect() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key='matching_threshold'").fetchone()
-        current = json.loads(row[0]) if row else 0.48
+        current = json.loads(row[0]) if row else 0.35
         tuned = current + EMA_ALPHA * (suggested - current)
         tuned = round(max(LO, min(HI, tuned)), 3)
         conn.execute("UPDATE settings SET value=? WHERE key='matching_threshold'", (json.dumps(tuned),))

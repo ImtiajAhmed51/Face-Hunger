@@ -15,6 +15,8 @@ build/
 
 # --- Frontend build (optional: remove dist/ line if you want to commit built UI) ---
 frontend/dist/
+frontend/dist-prev-*/
+frontend/dist-identical-tmp/
 *.tsbuildinfo
 
 # --- App data / index (private — never push) ---
@@ -55,6 +57,11 @@ models/
 # allow UI assets if any under src
 !frontend/src/**/*.svg
 !frontend/src/**/*.png
+!frontend/public/apple-touch-icon.png
+!frontend/public/icon-192.png
+!frontend/public/icon-512.png
+!frontend/public/artwork/salt-plain.webp
+!frontend/public/artwork/salt-plain-small.webp
 
 # --- Secrets / local config ---
 .env
@@ -84,6 +91,8 @@ temp/
 .ruff_cache/
 coverage/
 htmlcov/
+frontend/test-results/
+frontend/playwright-report/
 
 # --- Archives ---
 *.zip
@@ -95,8 +104,9 @@ tests/fixtures/raw/
 # Upgrade-test fixtures (tiny, synthetic)
 !tests/fixtures/upgrade/**
 
-# Visual QA output (regenerated; baselines live in frontend/visual/baselines)
+# Visual QA & audit output (regenerated locally)
 artifacts/
+audit-reports/
 
 # Local tool settings
 .claude/

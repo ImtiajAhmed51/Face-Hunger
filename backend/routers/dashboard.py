@@ -5,6 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 
 from ..deps import db, engine, worker
+from ..review_confidence import NEEDS_REVIEW
 from ..services.presenters import (
     _cleanup_counts,
     _job_row,
@@ -28,7 +29,7 @@ def dashboard():
         """SELECT COUNT(*) AS c FROM (
              SELECT 1 FROM faces f JOIN media m ON m.id=f.media_id
              WHERE f.deleted_at IS NULL AND m.deleted_at IS NULL AND m.missing=0
-               AND f.review_state='unreviewed'
+               AND f.review_state='unreviewed' AND """ + NEEDS_REVIEW + """
              GROUP BY f.media_id,
                CASE
                  WHEN f.person_id IS NOT NULL THEN 'p:' || f.person_id

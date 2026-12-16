@@ -23,9 +23,9 @@ import json
 import logging
 import threading
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Callable, Optional
-
 
 from ..ops.priority import lower_thread_priority
 
@@ -79,8 +79,9 @@ Handler = Callable[[JobContext], Optional[dict]]
 
 
 class JobManager:
-    def __init__(self, db):
+    def __init__(self, db, *, scope=nullcontext):
         self.db = db
+        self._scope = scope
         self.handlers: dict[str, Handler] = {}
         self._cond = threading.Condition()
         self._thread: Optional[threading.Thread] = None
@@ -101,13 +102,14 @@ class JobManager:
                 self._thread = threading.Thread(target=self._loop, name="job-runner", daemon=True)
                 self._thread.start()
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 5.0) -> bool:
         with self._cond:
             self._stop = True
             self._cond.notify_all()
             thread = self._thread
-        if thread is not None:
+        if thread is not None and thread is not threading.current_thread():
             thread.join(timeout)
+        return thread is None or not thread.is_alive()
 
     def _recover(self) -> list[int]:
         """After a crash/kill: running jobs go back to the queue (bounded retries)."""
@@ -281,7 +283,8 @@ class JobManager:
     def _execute(self, job: dict) -> None:
         ctx = JobContext(self, job)
         try:
-            result = self.handlers[job["kind"]](ctx) or {}
+            with self._scope():
+                result = self.handlers[job["kind"]](ctx) or {}
         except Cancelled:
             ctx.progress(force=True)
             self._finish(job["id"], "cancelled")
@@ -307,6 +310,17 @@ class _Shutdown(Exception):
     """Raised at a checkpoint during app shutdown: the job is re-queued, not failed."""
 
 
+def _extra(raw) -> Optional[dict]:
+    """Scan details (time left, current folder, read speed) as an object; never fails the job list."""
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 def job_row(row: Optional[dict]) -> Optional[dict]:
     """API shape: the legacy index-job fields plus queue metadata."""
     if not row:
@@ -328,6 +342,7 @@ def job_row(row: Optional[dict]) -> Optional[dict]:
         "error": row.get("error"),
         "payload": {k: v for k, v in json.loads(row.get("payload") or "{}").items() if k != "secret"},
         "progress": json.loads(row.get("progress") or "{}"),
+        "extra": _extra(row.get("extra")),
         "attempts": int(row.get("attempts") or 0),
         "created_at": row.get("created_at"),
         "started_at": row.get("started_at"),

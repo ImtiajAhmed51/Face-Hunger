@@ -103,7 +103,10 @@ class Assistant:
         result = {
             "query": query,
             "filters": {"people": parsed["people"], "people_mode": parsed["mode"], "kind": parsed["kind"],
-                        "date_from": parsed["date_from"], "date_to": parsed["date_to"]},
+                        "date_from": parsed["date_from"], "date_to": parsed["date_to"],
+                        "exclude_people": parsed["exclude_people"], "faces_min": parsed["faces_min"],
+                        "faces_max": parsed["faces_max"]},
+            "understood_as": parsed["understood_as"],
             "people_names": [names.get(p, f"Person {p}") for p in parsed["people"]],
             "text": text, "expansions": [], "source": "rules", "model": None,
         }
@@ -124,7 +127,9 @@ class Assistant:
     def hybrid_query(self, rewritten: dict, **extra) -> dict:
         f = rewritten["filters"]
         return {"text": rewritten["text"] or None, "expansions": rewritten["expansions"], "people": f["people"],
-                "people_mode": f["people_mode"], "kind": f["kind"], "date_from": f["date_from"], "date_to": f["date_to"], **extra}
+                "people_mode": f["people_mode"], "kind": f["kind"], "date_from": f["date_from"], "date_to": f["date_to"],
+                "exclude_people": f.get("exclude_people") or [], "faces_min": f.get("faces_min"),
+                "faces_max": f.get("faces_max"), **extra}
 
     # -- captions --------------------------------------------------------------------------
     @staticmethod
@@ -155,7 +160,8 @@ class Assistant:
         if existing and not force:
             return {"caption": existing["caption"], "tags": json.loads(existing["tags"]), "model": existing["model"]}
         model = self.model()
-        row = self.s.db.one("SELECT id, path, kind FROM media WHERE id=?", (media_id,))
+        row = self.s.db.one("SELECT id, path, kind, text_generation FROM media WHERE id=? AND deleted_at IS NULL",
+                            (media_id,))
         if model is None or row is None:
             return None
         image = self._image(row)
@@ -167,6 +173,10 @@ class Assistant:
             return None
         tags = self.tags_from(text)
         with self.s.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT text_generation FROM media WHERE id=? AND deleted_at IS NULL", (media_id,)).fetchone()
+            if not current or current[0] != row["text_generation"]:
+                return None
             conn.execute("INSERT OR REPLACE INTO media_captions(media_id, caption, tags, model) VALUES (?,?,?,?)",
                          (media_id, text, json.dumps(tags), VLM_DIR))
             conn.execute("DELETE FROM caption_fts WHERE rowid=?", (media_id,))

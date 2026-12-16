@@ -1,17 +1,14 @@
-import { Button } from "@/components/primitives/button";
-import { useState } from "react";
-import { mutate, number, request } from "../api";
-import { undoAudit, type Audited } from "../audit";
-import { OrganizeActions } from "./OrganizeActions";
-import { useAction, useApp } from "../context";
+import { useMemo, useRef } from "react";
+import { number, request } from "../api";
 import { useSelection } from "../hooks";
-import type { HybridMedia, HybridQuery, HybridResult, Media } from "../types";
-import { idsBetween } from "../virtual/geometry";
+import type { HybridMedia, HybridQuery, HybridResult } from "../types";
 import { useWindowedPages } from "../virtual/useWindowedPages";
 import { Icon } from "./Icon";
-import { VirtualMediaGrid } from "./MediaGrid";
-import { MediaViewer } from "./MediaViewer";
-import { Badge, ConfirmDialog, Empty, ErrorNotice, GallerySkeleton } from "./ui";
+import { SelectLoaded } from "./MediaGrid";
+import { SharedMediaGrid } from "./media/SharedMediaGrid";
+import { SelectionBar } from "./SelectionBar";
+import { Badge, Empty, ErrorNotice } from "./ui";
+import { describeWhy } from "../lib/searchChips";
 
 const SIGNAL_LABELS: Record<string, string> = {
   text: "Content",
@@ -27,19 +24,14 @@ export function HybridResults({ query }: { query: HybridQuery }) {
     request<HybridResult>("/search/hybrid", { method: "POST", body: { ...query, page, limit }, signal }));
   const first = windowed.firstPage as HybridResult | undefined;
   const selection = useSelection(key);
-  const action = useAction();
-  const { pushUndo } = useApp();
-  const [viewer, setViewer] = useState<{ id: number; index: number } | null>(null);
-  const openViewer = (id: number) => setViewer({ id, index: windowed.indexOf(item => item.id === id) });
-  const [deleteOpen, setDeleteOpen] = useState(false);
-  const [anchor, setAnchor] = useState<number | null>(null);
   const ids = Array.from(selection.selected);
+  const aspects = useResultAspects(windowed, key);
 
-  if (windowed.loading) return <GallerySkeleton label="Searching your library" />;
   return (
     <section className="collection" aria-label="Search results">
-      <div className="collection-bar">
+      <div className="collection-bar photos-summary">
         <div className="inline-actions">
+          <SelectLoaded items={windowed.loaded} selection={selection} compact />
           <span className="muted small-text" role="status">
             {windowed.count === 1 ? '1 result' : `${number(windowed.count)} results`}{first ? ` in ${Math.round(first.took_ms)} ms` : ""}
             {ids.length ? ` · ${number(ids.length)} selected` : ""}
@@ -48,17 +40,8 @@ export function HybridResults({ query }: { query: HybridQuery }) {
             {first?.signals.map((signal) => <Badge key={signal} tone="teal">{SIGNAL_LABELS[signal] ?? signal}</Badge>)}
           </span>
         </div>
-        {ids.length > 0 && (
-          <div className="inline-actions" role="region" aria-label="Selected results actions">
-
-            <OrganizeActions ids={ids} onDone={selection.clear} />
-            <Button className="button small danger-text" disabled={action.busy} onClick={() => setDeleteOpen(true)}>
-              <Icon name="trash" size={16} />Delete
-            </Button>
-            <Button className="button ghost small" onClick={selection.clear}>Clear selection</Button>
-          </div>
-        )}
       </div>
+      {first && first.items.length > 0 && <WhySummary items={first.items} />}
       {first?.warnings.map((warning) => (
         <div key={warning} className="search-unmatched" role="status">
           <Icon name="alert" size={18} />
@@ -66,45 +49,74 @@ export function HybridResults({ query }: { query: HybridQuery }) {
         </div>
       ))}
       <ErrorNotice error={windowed.error} retry={windowed.reload} />
-      {!windowed.count ? (
+      {windowed.error && !windowed.count ? null : !windowed.loading && !windowed.count ? (
         <Empty icon="search" title="No moments match just yet"
           description="Try different words, a wider date range, ANY instead of ALL, or fewer people." />
       ) : (
-        <VirtualMediaGrid
-          windowed={windowed as unknown as ReturnType<typeof useWindowedPages<Media>>}
-          selected={selection.selected}
+        <SharedMediaGrid compact source={windowed} loading={windowed.loading}
+          selection={selection}
           label="Search results"
-          onOpen={openViewer}
-          onClear={selection.clear}
-          onSelectAll={() => selection.addRange(windowed.loaded.map((item) => item.id))}
-          onDelete={() => { if (ids.length) setDeleteOpen(true); }}
-          onSelect={(id, index, mode) => {
-            if (mode === "range" && anchor !== null) selection.addRange(idsBetween(anchor, index, windowed.getItem));
-            else if (mode === "paint") selection.addRange([id]);
-            else { setAnchor(index); selection.toggle(id); }
-          }}
+          aspects={aspects}
+          describe={(item) => describeWhy((item as HybridMedia).why)}
         />
       )}
-      {viewer !== null && (
-        <MediaViewer id={viewer.id} onClose={() => setViewer(null)} paging={{ index: viewer.index, total: windowed.count,
-          onStep: async delta => {
-            const item = await windowed.getItemAt(viewer.index + delta);
-            if (item) setViewer({ id: item.id, index: viewer.index + delta });
-          } }} />
-      )}
-      <ConfirmDialog
-        open={deleteOpen}
-        onClose={() => setDeleteOpen(false)}
-        title={`Move ${ids.length} item(s) to Deleted?`}
-        description="Original files stay on disk. You can undo this, or restore them later from the Deleted tab."
-        label="Delete"
-        onConfirm={async () => {
-          const target = [...ids];
-          const result = await mutate<Audited>("/batch/delete", { media_ids: target });
-          selection.clear();
-          pushUndo(`Moved ${target.length} item(s) to Deleted`, undoAudit(result.audit_id));
-        }}
-      />
+      <SelectionBar ids={ids} onClear={selection.clear} onDeleted={() => windowed.reload()} />
     </section>
+  );
+}
+
+/**
+ * Width/height ratio of every result, in rank order, so search shows the same justified rows as Photos
+ * (every picture keeps its shape). Search ranks page by page, so ratios come from the pages loaded so far;
+ * results not seen yet take the typical shape of those seen. Ratios are remembered for the whole search and only
+ * ever added — never forgotten when a page scrolls out of the loaded window — so rows of results already
+ * seen never move, and the layout cannot oscillate (rows → scroll range → pages → rows).
+ */
+export function useResultAspects(windowed: { count: number; getItem: (index: number) => HybridMedia | undefined }, query: string) {
+  const { count, getItem } = windowed;
+  const memory = useRef<{ query: string; ratios: Float32Array; known: number }>({ query: "", ratios: new Float32Array(0), known: 0 });
+  let m = memory.current;
+  if (m.query !== query || m.ratios.length !== count) {
+    const ratios = new Float32Array(count);
+    if (m.query === query) ratios.set(m.ratios.subarray(0, Math.min(count, m.ratios.length)));
+    m = memory.current = { query, ratios, known: m.query === query ? m.known : 0 };
+  }
+  let added = 0;
+  for (let i = 0; i < count; i++) {
+    if (m.ratios[i]) continue;
+    const item = getItem(i);
+    if (item?.width && item.height) { m.ratios[i] = item.width / item.height; added++; }
+  }
+  if (added) m.known += added;
+  const known = m.known;
+  // A new array only when something new became known (the grid re-lays out on identity change).
+  return useMemo(() => {
+    if (!count) return null;
+    // Results not seen yet take the typical (median) shape of those seen, so the page height — and the
+    // scrollbar — barely change as more pages arrive.
+    const seen = Array.from(memory.current.ratios).filter((r) => r > 0).sort((a, b) => a - b);
+    const typical = seen.length ? seen[Math.floor(seen.length / 2)] : 0;
+    return Float32Array.from(memory.current.ratios, (r) => r || typical);
+  }, [query, count, known]);
+}
+
+/** What the first page of results has in common, in words (each tile's tooltip has the details). */
+function WhySummary({ items }: { items: HybridMedia[] }) {
+  const withWhy = items.filter((i) => i.why);
+  if (!withWhy.length) return null;
+  const guessed = withWhy.filter((i) => i.why!.date && !i.why!.date.reliable).length;
+  const faces = withWhy.map((i) => i.why!.faces);
+  const lo = Math.min(...faces), hi = Math.max(...faces);
+  const people = new Map<number, { name: string; n: number }>();
+  for (const i of withWhy) for (const p of i.why!.people ?? []) people.set(p.id, { name: p.name, n: (people.get(p.id)?.n ?? 0) + 1 });
+  return (
+    <p className="search-why" role="note">
+      <Icon name="info" size={14} />
+      <span>
+        {[...people.values()].map((p) => `${p.name} in ${p.n === withWhy.length ? "all" : p.n} of ${withWhy.length}`).join(" · ")}
+        {people.size ? " · " : ""}{lo === hi ? `${lo} clear ${lo === 1 ? "face" : "faces"} each` : `${lo}–${hi} clear faces`}
+        {guessed ? ` · ${guessed} with a guessed date` : ""} · hover a picture for why it matched
+      </span>
+    </p>
   );
 }

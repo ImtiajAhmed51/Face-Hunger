@@ -22,18 +22,29 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 import uvicorn
 
 from .app import create_app
-from .config import Config
+from .config import Config, ConfigError
 from .ops import logging as structured_logging
-
-config = Config()
-config.prepare()
-structured_logging.configure(config.log_level, config.log_format)
-app = create_app(config)
+from .ops.instance import library_instance
+from .routers.auth import _is_loopback, require_lan_pairing
 
 
 def main():
+    structured_logging.install_resilient_stdio()
+    config = Config()
     config.prepare()
-    print(f"Face Hunger starting on http://{config.host}:{config.port}")
+    structured_logging.configure(config.log_level, config.log_format)
+    with library_instance(config.data_dir):
+        run_server(config)
+
+
+def run_server(config: Config):
+    app = create_app(config)
+    require_lan_pairing(config.host, app.state.services.db)
+    cert, key = config.tls_certfile, config.tls_keyfile
+    if (not _is_loopback(config.host) or cert or key) and not (cert and key and cert.is_file() and key.is_file()):
+        raise ConfigError("Configure LFS_TLS_CERTFILE and LFS_TLS_KEYFILE for HTTPS.")
+    scheme = "https" if cert else "http"
+    print(f"Face Hunger starting on {scheme}://{config.host}:{config.port}")
     print(f"  data_dir  = {config.data_dir}")
     print(f"  model_dir = {config.model_dir}")
     print(f"  frontend  = {config.frontend_dir}")
@@ -47,6 +58,9 @@ def main():
         timeout_graceful_shutdown=5,  # open progress streams must not block restart forever
         log_level=config.log_level.lower(),
         access_log=False,  # replaced by the request-id access log
+        proxy_headers=False,
+        ssl_certfile=str(cert) if cert else None,
+        ssl_keyfile=str(key) if key else None,
         log_config=None,  # keep our structured handlers
     )
 

@@ -22,6 +22,13 @@ def list_libraries():
     return {"items": services().libraries.list()}
 
 
+@router.post("/api/libraries/refresh")
+def refresh_libraries(request: Request):
+    """Re-probe all configured libraries and return their current online/offline status."""
+    _require_csrf(request)
+    return services().libraries.refresh_status()
+
+
 @router.post("/api/libraries")
 def add_library(body: LibraryBody, request: Request):
     _require_csrf(request)

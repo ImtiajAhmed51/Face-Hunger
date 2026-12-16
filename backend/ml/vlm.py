@@ -23,7 +23,6 @@ from typing import Optional
 
 import numpy as np
 
-
 logger = logging.getLogger(__name__)
 
 MODEL_ID = "smolvlm2-500m"

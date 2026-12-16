@@ -14,11 +14,13 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-_PTS = re.compile(r"pts_time:\s*([0-9.]+)")
+_PTS = re.compile(r"pts_time:\s*([-+0-9.eE]+)")
 _PROGRESS = re.compile(r"out_time_us=(\d+)")
 
 
@@ -46,15 +48,25 @@ def extract_keyframes(path: Path, *, ffmpeg: str, hwaccel: bool = True, threshol
         # it is ~1.5x faster than 2 software threads at ~5% of the CPU. Falls back to software.
         accel = ["-hwaccel", "auto"] if hwaccel else ["-threads", "2"]
         cmd = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "info", *accel, "-i", str(path),
-               "-an", "-sn", "-vf", vf, "-fps_mode", "vfr", "-q:v", "4", "-frames:v", str(limit),
+               "-an", "-sn", "-vf", vf, "-fps_mode", "vfr", "-pix_fmt", "yuvj420p", "-q:v", "4", "-frames:v", str(limit),
                "-progress", "pipe:1", "-nostats", str(out)]
-        nice = (lambda: os.nice(10)) if hasattr(os, "nice") else None  # background work yields to the UI
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
-                                preexec_fn=nice)
-        stderr_lines: list[str] = []
-        import threading
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+        if hasattr(os, "setpriority"):
+            try:
+                os.setpriority(os.PRIO_PROCESS, proc.pid, 10)
+            except OSError:
+                pass  # Priority is advisory. The decoder can run at its inherited priority.
+        tail = deque(maxlen=12)
+        times = []
 
-        reader = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+        def read_diagnostics():
+            for line in proc.stderr:
+                tail.append(line)
+                match = _PTS.search(line) if "Parsed_showinfo" in line else None
+                if match and len(times) < limit:
+                    times.append(float(match.group(1)))
+
+        reader = threading.Thread(target=read_diagnostics, daemon=True)
         reader.start()
         try:
             for line in proc.stdout:
@@ -77,8 +89,7 @@ def extract_keyframes(path: Path, *, ffmpeg: str, hwaccel: bool = True, threshol
                                      max_gap=max_gap, width=width, limit=limit, duration=duration,
                                      checkpoint=checkpoint, progress=progress)
         if proc.returncode != 0:
-            tail = "".join(stderr_lines[-5:]).strip()
-            raise RuntimeError(f"ffmpeg scene detection failed: {tail[-300:]}")
-        times = [float(m.group(1)) for line in stderr_lines if "Parsed_showinfo" in line and (m := _PTS.search(line))]
+            message = "".join(tail).strip()
+            raise RuntimeError(f"ffmpeg scene detection failed: {message[-1200:]}")
         files = sorted(Path(tmp).glob("k*.jpg"))
         return [Keyframe(t, f.read_bytes()) for t, f in zip(times, files)]

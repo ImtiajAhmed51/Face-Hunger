@@ -120,4 +120,9 @@ def empty_duplicate_bin(body: ConfirmBody, request: Request):
     _require_csrf(request)
     if body.confirm != "EMPTY":
         raise HTTPException(400, "Type EMPTY to confirm")
-    return services().dedupe.empty_bin()
+    from ..services.library import UndoError
+
+    try:
+        return services().dedupe.empty_bin()
+    except UndoError as exc:
+        raise HTTPException(409, str(exc)) from exc

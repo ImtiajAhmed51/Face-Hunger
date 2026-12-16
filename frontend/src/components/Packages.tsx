@@ -5,7 +5,7 @@ import { useAction, useApp } from "../context";
 import { useResource } from "../hooks";
 import { useT } from "../i18n";
 import type { Job } from "../types";
-import { ErrorNotice } from "./ui";
+import { ErrorNotice, Loading } from "./ui";
 
 interface PackageList { items: { name: string; bytes: number; created_at: string }[]; jobs: Job[] }
 
@@ -23,6 +23,8 @@ export function PackagesPanel() {
   return (
     <section className="settings-section" aria-labelledby="packages-heading">
       <div className="section-heading"><div><h2 id="packages-heading">{t("pack.title")}</h2><p>{t("pack.help")}</p></div></div>
+      <ErrorNotice error={list.error} retry={list.reload} />
+      {list.loading && !list.data && <Loading label={t("common.loading")} />}
       {!!list.data?.items.length && (
         <ul className="health-backups">
           {list.data.items.map((item) => (
@@ -55,12 +57,16 @@ export function PackagesPanel() {
             <option value="overwrite">{t("pack.conflict.overwrite")}</option>
           </select>
         </label>
-        <Button className="button small" disabled={action.busy || !source.trim() || !pass}>{t("pack.import")}</Button>
-        {importJob && (
+        <Button type="submit" className="button small" disabled={action.busy || !source.trim() || !pass}>
+          {action.busy ? "Starting…" : t("pack.import")}
+        </Button>
+        {importJob && importJob.status === "failed" ? (
+          <ErrorNotice error={importJob.error || "Package import failed."} />
+        ) : importJob && (
           <p role="status" className="small-text">
             {importJob.status === "completed"
               ? t("pack.imported", { fresh: number(report.media_new ?? 0), matched: number(report.media_matched ?? 0), conflicts: number(report.conflicts?.length ?? 0) })
-              : importJob.status === "failed" ? (importJob.error ?? "") : t("pack.verifying")}
+              : t("pack.verifying")}
           </p>
         )}
         <ErrorNotice error={action.error} />

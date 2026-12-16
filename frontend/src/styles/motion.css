@@ -1,0 +1,327 @@
+/* ==========================================================================
+   Face Hunger — Centralized Motion & Micro-Interaction System
+   Inspired by Apple Photos / iOS Liquid Glass + Google Material Motion.
+   Imported into @layer app-theme (below @layer accessibility).
+   GPU-composited (transform & opacity only); zero layout thrashing.
+   ========================================================================== */
+
+:root {
+  /* Motion duration scale */
+  --motion-instant: 100ms;
+  --motion-micro: 150ms;
+  --motion-hover: 180ms;
+  --motion-standard: 240ms;
+  --motion-modal: 300ms;
+  --motion-page: 260ms;
+  --motion-photo: 360ms;
+
+  /* Easing & spring curves */
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring-snappy: cubic-bezier(0.22, 1.16, 0.36, 1);
+  --ease-spring-gentle: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    /* Underdamped spring curve (damping ~0.78) for tactile Apple-like release */
+    --ease-spring-snappy: linear(
+      0, 0.088, 0.285, 0.517, 0.725, 0.885, 0.992, 1.049, 1.069, 1.064,
+      1.046, 1.026, 1.01, 1, 0.996, 0.996, 0.998, 1
+    );
+  }
+}
+
+/* --------------------------------------------------------------------------
+   1. Page Route Transitions (persistent shell stays completely rock-steady)
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: no-preference) {
+  .route-stage {
+    animation: route-enter var(--motion-page) var(--ease-enter) both;
+  }
+}
+@keyframes route-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   2. Progressive Thumbnail Reveal (blur-to-sharp without scroll replay)
+   -------------------------------------------------------------------------- */
+.thumbnail img {
+  transition: opacity var(--motion-standard) var(--ease-enter);
+}
+.thumbnail.thumbnail-loading img {
+  opacity: 0;
+}
+
+/* --------------------------------------------------------------------------
+   3. Navigation Motion (Sidebar, Bottom Nav, Top Bar Search)
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: no-preference) {
+  .shell-sidebar {
+    transition:
+      width var(--motion-standard) var(--ease-standard),
+      padding var(--motion-standard) var(--ease-standard);
+  }
+
+  .shell-sidebar .nav-link svg,
+  .navigation-drawer .nav-link svg {
+    transition: transform var(--motion-hover) var(--ease-spring-snappy), color var(--motion-micro) var(--ease-standard);
+  }
+  .shell-sidebar .nav-link:hover svg,
+  .navigation-drawer .nav-link:hover svg {
+    transform: translateX(2px);
+  }
+
+  /* Bottom Navigation spring selection & active icon pop */
+  .bottom-nav-selection {
+    transition:
+      translate var(--motion-modal) var(--ease-spring-snappy),
+      opacity var(--motion-micro) var(--ease-standard);
+  }
+  .bottom-nav .bottom-nav-item[aria-current="page"] .bottom-nav-icon {
+    animation: nav-icon-pop 320ms var(--ease-spring-snappy);
+  }
+  .bottom-nav .bottom-nav-item:active {
+    transform: scale(0.95);
+  }
+
+  /* Top search bar focus glow */
+  .shell-bar .topbar-search {
+    transition:
+      box-shadow var(--motion-hover) var(--ease-standard),
+      border-color var(--motion-hover) var(--ease-standard),
+      background-color var(--motion-hover) var(--ease-standard);
+  }
+  .shell-bar .topbar-search:focus-within {
+    border-color: color-mix(in srgb, var(--pu-primary) 45%, var(--glass-control-border));
+    box-shadow: var(--glass-focus-ring), inset 0 1px 0 var(--material-rim);
+  }
+}
+
+@keyframes nav-icon-pop {
+  0% { transform: scale(0.84); }
+  55% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+
+/* --------------------------------------------------------------------------
+   4. Buttons, Selection Checkmarks, Favorite Star & Menus
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: no-preference) {
+  .button,
+  .icon-button {
+    transition:
+      transform var(--motion-micro) var(--ease-spring-snappy),
+      background-color var(--motion-hover) var(--ease-standard),
+      border-color var(--motion-hover) var(--ease-standard),
+      box-shadow var(--motion-hover) var(--ease-standard),
+      color var(--motion-micro) var(--ease-standard),
+      filter var(--motion-micro) var(--ease-standard);
+  }
+  .button:active:not(:disabled),
+  .icon-button:active:not(:disabled) {
+    transform: scale(0.965);
+    transition-duration: var(--motion-instant);
+  }
+
+  /* Selection checkmark spring pop & multi-select bar entrance */
+  .timeline-tile.selected .tile-check,
+  .person-card.selected .person-check {
+    animation: check-pop 240ms var(--ease-spring-snappy);
+  }
+  .selection-bar {
+    animation: selection-bar-spring var(--motion-standard) var(--ease-enter) both;
+  }
+
+  /* Favorite star / heart toggle pop */
+  button[aria-pressed="true"][aria-label*="favorite" i] svg,
+  button[aria-pressed="true"][aria-label*="Favorite" i] svg {
+    animation: fav-pop 340ms var(--ease-spring-snappy);
+  }
+
+  /* Origin-aware dropdown & popover menu reveal */
+  .photos-results .actions-menu[open] > div,
+  .photos-results .pg-find-list,
+  .pv-root .pv-menu {
+    transform-origin: top right;
+    animation: menu-pop var(--motion-micro) var(--ease-enter) both;
+  }
+
+  /* Interactive checkbox & radio subtle spring */
+  input[type="checkbox"],
+  input[type="radio"] {
+    transition: transform var(--motion-instant) var(--ease-spring-snappy);
+  }
+  input[type="checkbox"]:checked,
+  input[type="radio"]:checked {
+    animation: check-pop 200ms var(--ease-spring-snappy);
+  }
+}
+
+@keyframes check-pop {
+  0% { transform: scale(0.76); }
+  60% { transform: scale(1.12); }
+  100% { transform: scale(1); }
+}
+
+@keyframes fav-pop {
+  0% { transform: scale(0.75); }
+  50% { transform: scale(1.25); }
+  100% { transform: scale(1); }
+}
+
+@keyframes menu-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes selection-bar-spring {
+  from {
+    opacity: 0;
+    transform: translateY(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   5. Modals, Dialogs, CommandPalette & Toast Notifications
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: no-preference) {
+  .dialog[open]:not(.navigation-drawer) {
+    animation: modal-spring-in var(--motion-modal) var(--ease-enter) both;
+  }
+  .dialog[open]:not(.navigation-drawer)::backdrop {
+    animation: backdrop-fade-in var(--motion-standard) var(--ease-standard) both;
+  }
+
+  .toast-stack > .toast {
+    animation: toast-spring-in var(--motion-standard) var(--ease-spring-snappy) both;
+  }
+
+  .command-palette .palette-option {
+    transition:
+      background-color var(--motion-instant) var(--ease-standard),
+      color var(--motion-instant) var(--ease-standard),
+      transform var(--motion-instant) var(--ease-standard);
+  }
+  .command-palette .palette-option:active {
+    transform: scale(0.985);
+  }
+
+  /* Smooth photo viewer HUD & info drawer transitions */
+  .pv-root .pv-top,
+  .pv-root .pv-nav {
+    transition:
+      opacity var(--motion-standard) var(--ease-standard),
+      transform var(--motion-standard) var(--ease-enter);
+  }
+  .pv-root .pv-info-slot {
+    transition: width var(--motion-modal) var(--ease-enter), opacity var(--motion-standard) var(--ease-standard);
+  }
+}
+
+@keyframes modal-spring-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes backdrop-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes toast-spring-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* --------------------------------------------------------------------------
+   6. Smooth Theme Switching (Light / Dark / System without initial load flash)
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: no-preference) {
+  html.theme-switching :is(
+    body,
+    .shell-bar,
+    .shell-sidebar,
+    .bottom-nav-tabs,
+    .bottom-nav-search,
+    .dialog,
+    .settings-section,
+    .library-card,
+    .stat-card,
+    .button,
+    .photos-filter-pill
+  ) {
+    transition:
+      background-color var(--motion-standard) var(--ease-standard),
+      color var(--motion-standard) var(--ease-standard),
+      border-color var(--motion-standard) var(--ease-standard),
+      box-shadow var(--motion-standard) var(--ease-standard);
+  }
+
+  .theme-switch button[aria-pressed="true"] svg {
+    animation: theme-icon-pop 300ms var(--ease-spring-snappy);
+  }
+}
+
+@keyframes theme-icon-pop {
+  0% { transform: rotate(-28deg) scale(0.8); }
+  65% { transform: rotate(8deg) scale(1.08); }
+  100% { transform: rotate(0deg) scale(1); }
+}
+
+/* --------------------------------------------------------------------------
+   7. Complete Reduced-Motion Safety Override
+   -------------------------------------------------------------------------- */
+@media (prefers-reduced-motion: reduce) {
+  .route-stage,
+  .dialog[open]:not(.navigation-drawer),
+  .dialog[open]:not(.navigation-drawer)::backdrop,
+  .toast-stack > .toast,
+  .selection-bar,
+  .bottom-nav .bottom-nav-item[aria-current="page"] .bottom-nav-icon,
+  .theme-switch button[aria-pressed="true"] svg,
+  .timeline-tile.selected .tile-check,
+  .person-card.selected .person-check,
+  .photos-results .actions-menu[open] > div,
+  .photos-results .pg-find-list,
+  .pv-root .pv-menu {
+    animation: none;
+  }
+  .button:active:not(:disabled),
+  .icon-button:active:not(:disabled),
+  .bottom-nav .bottom-nav-item:active,
+  .shell-sidebar .nav-link:hover svg {
+    transform: none;
+  }
+}

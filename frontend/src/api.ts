@@ -9,17 +9,29 @@ export function queryString(values: Record<string, unknown> | MediaFilters): str
   return params.toString();
 }
 
+/** An error from the server, with its status and the structured ``detail`` (e.g. {code, person}). */
+export type ApiError = Error & { status?: number; detail?: unknown };
+export const LAN_SESSION_REQUIRED = 'lfs:lan-session-required';
+
 async function responseError(response: Response): Promise<Error> {
   let detail = '';
+  let raw: unknown;
   try {
     const body = await response.json();
+    if (response.status === 401 && body?.pin_required === true && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(LAN_SESSION_REQUIRED));
+    }
+    raw = body.detail;
     detail = typeof body.detail === 'string' ? body.detail
       : body.detail && typeof body.detail.message === 'string' ? [body.detail.message, body.detail.next_step].filter(Boolean).join(' ')
       : Array.isArray(body.detail)
       ? body.detail.map((item: { loc?: unknown[]; msg?: string }) => `${item.loc?.join('.') ?? 'Request'}: ${item.msg ?? 'Invalid value'}`).join('; ')
       : JSON.stringify(body.detail ?? body);
   } catch { /* Non-JSON proxy errors use the status description below. */ }
-  return new Error(detail || `The local server returned ${response.status} ${response.statusText}. Check that the backend is running and try again.`);
+  const error: ApiError = new Error(detail || `The local server returned ${response.status} ${response.statusText}. Check that the backend is running and try again.`);
+  error.status = response.status;
+  error.detail = raw;
+  return error;
 }
 
 export async function request<T>(path: string, options: { method?: string; body?: unknown; signal?: AbortSignal } = {}): Promise<T> {

@@ -2,8 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { prerenderToNodeStream } from 'react-dom/static';
 import { MemoryRouter } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App } from './App';
 import { AppProvider } from './context';
+import { ViewerProvider } from './contexts/ViewerContext';
+import { LanGate, type AuthStatus } from './components/LanGate';
+import { apiKey } from './queryClient';
 import { Empty, ErrorNotice, GallerySkeleton, PageHeader, Pagination, Thumbnail } from './components/ui';
 
 const render = (node: React.ReactNode) => renderToStaticMarkup(<MemoryRouter>{node}</MemoryRouter>);
@@ -40,18 +44,45 @@ describe('shared UI semantics', () => {
 });
 
 describe('application route rendering', () => {
-  it.each(['/', '/photos', '/videos', '/people', '/clusters', '/review', '/duplicates', '/cleanup', '/search', '/settings', '/health', '/timeline', '/events', '/albums', '/favorites', '/storage', '/libraries', '/deleted', '/no-faces'])('renders %s without React errors', async path => {
+  it.each(['/', '/photos', '/photos?view=videos', '/photos?view=recently-added', '/videos', '/recently-added', '/people', '/clusters', '/review', '/duplicates', '/cleanup', '/search', '/settings', '/health', '/timeline', '/events', '/map', '/albums', '/favorites', '/storage', '/libraries', '/deleted', '/no-faces'])('renders %s without React errors', async path => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       // prerender waits for code-split (lazy) screens instead of emitting their skeleton.
-      const { prelude } = await prerenderToNodeStream(<MemoryRouter initialEntries={[path]}><AppProvider><App /></AppProvider></MemoryRouter>);
+      const { prelude } = await prerenderToNodeStream(
+        <QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={[path]}>
+          <AppProvider><ViewerProvider><App /></ViewerProvider></AppProvider>
+        </MemoryRouter></QueryClientProvider>,
+      );
       let html = '';
       for await (const chunk of prelude) html += chunk.toString();
       expect(html).toContain('id="main-content"');
       expect(html).toContain('aria-label="Main navigation"');
       expect(html).toContain('aria-label="Settings"');
+      expect(html).toContain('aria-label="Open navigation"');
       expect(html).toMatch(/<h1>/);
       expect(errors).not.toHaveBeenCalled();
     } finally { errors.mockRestore(); }
+  });
+});
+
+describe('network access gate', () => {
+  it('waits for the session check before rendering protected pages', () => {
+    const html = renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}>
+      <LanGate>{() => <main>Private library</main>}</LanGate>
+    </QueryClientProvider>);
+    expect(html).toContain('Checking network access');
+    expect(html).not.toContain('Private library');
+  });
+
+  it('prompts for the configured passphrase on a locked network device', () => {
+    const client = new QueryClient();
+    client.setQueryData<AuthStatus>(apiKey('/auth/status'), {
+      pin_enabled: true, guest_enabled: false, is_local_host: false, authenticated: false, role: null,
+    });
+    const html = renderToStaticMarkup(<QueryClientProvider client={client}>
+      <LanGate>{() => <main>Private library</main>}</LanGate>
+    </QueryClientProvider>);
+    expect(html).toContain('aria-label="Network passphrase"');
+    expect(html).not.toContain('Private library');
   });
 });

@@ -22,14 +22,30 @@ from typing import Any, Optional
 
 import numpy as np
 
-
 logger = logging.getLogger(__name__)
 
 RRF_K = 60
 EXACT_LIMIT = 5000  # filtered sets up to this size are scored exactly
+# Candidates taken from each ranked signal (text, expansions, captions, similar picture/face) before fusion.
+# Fixed for every page of a search, so all pages rank the same pool: the same total on every page, and pages
+# that join into one list (no repeats, no gaps). It used to grow with the page (3 × page × limit), so the total
+# changed while scrolling and the results grid kept resizing.
+CANDIDATE_POOL = 1200
 DEFAULT_WEIGHTS = {"text": 1.0, "similar_media": 1.0, "similar_face": 1.0, "recency": 0.0,
-                   "expansion": 0.5, "caption": 0.7}
+                   "expansion": 0.5, "caption": 0.7, "ocr": 0.95}
 MIN_TEXT_SIM = 0.0  # SigLIP similarities are low in absolute terms; ranking matters, not the value
+
+
+# Where a capture date comes from: the camera (photo EXIF, video container) is reliable; a date taken
+# from the file name or the file's modification time is only a guess.
+RELIABLE_DATE_SOURCES = ("exif", "container")
+# A "clear" face: clear enough to be someone you could recognise (strangers far in the background are not).
+CLEAR_FACE_QUALITY = 0.55
+_CLEAR = f"f.deleted_at IS NULL AND f.review_state != 'rejected' AND f.quality >= {CLEAR_FACE_QUALITY}"
+# People in the picture: a photo's clear faces; a video's most clear faces seen in one frame.
+FACE_COUNT_SQL = (f"CASE WHEN m.kind = 'video' THEN COALESCE((SELECT MAX(c) FROM (SELECT COUNT(*) AS c FROM faces f "
+                  f"WHERE f.media_id = m.id AND {_CLEAR} GROUP BY f.timestamp)), 0) "
+                  f"ELSE (SELECT COUNT(*) FROM faces f WHERE f.media_id = m.id AND {_CLEAR}) END")
 
 
 def build_filters(q: dict) -> tuple[list[str], list[Any]]:
@@ -65,6 +81,11 @@ def build_filters(q: dict) -> tuple[list[str], list[Any]]:
         where.append(f"NOT EXISTS (SELECT 1 FROM faces f WHERE f.media_id = m.id AND f.deleted_at IS NULL "
                      f"AND f.review_state != 'rejected' AND f.person_id IN ({ph}))")
         params.extend(excluded)
+    if q.get("faces_min") is not None or q.get("faces_max") is not None:
+        lo = int(q["faces_min"]) if q.get("faces_min") is not None else 0
+        hi = int(q["faces_max"]) if q.get("faces_max") is not None else 10_000
+        where.append(f"({FACE_COUNT_SQL}) BETWEEN ? AND ?")
+        params.extend([lo, hi])
     if q.get("min_quality") is not None:
         where.append("EXISTS (SELECT 1 FROM faces f WHERE f.media_id = m.id AND f.deleted_at IS NULL AND f.quality >= ?)")
         params.append(float(q["min_quality"]))
@@ -201,6 +222,50 @@ class HybridSearch:
 
     # -- main entry ---------------------------------------------------------
     def run(self, q: dict) -> dict:
+        """Search; every result also says why it matched (``why``). Ranking is unaffected by that."""
+        result = self._run(q)
+        try:
+            self._explain(result.get("items") or [], q)
+        except Exception:                      # an explanation must never break a search
+            logger.exception("search explanation failed")
+        return result
+
+    def _explain(self, items: list[dict], q: dict) -> None:
+        """Per result: which of the asked-for people are in it, its date (and whether that date is
+        reliable or only a guess from the file), how many clear faces it holds, and the visual rank."""
+        ids = [int(i["id"]) for i in items]
+        if not ids:
+            return
+        ph = ",".join("?" * len(ids))
+        wanted = [int(p) for p in q.get("people") or []]
+        present: dict[int, list[int]] = {}
+        if wanted:
+            for r in self.s.db.all(
+                    f"""SELECT DISTINCT f.media_id, f.person_id FROM faces f WHERE f.media_id IN ({ph})
+                        AND f.person_id IN ({','.join('?' * len(wanted))}) AND f.deleted_at IS NULL
+                        AND f.review_state != 'rejected'""", (*ids, *wanted)):
+                present.setdefault(r["media_id"], []).append(r["person_id"])
+        names = {r["id"]: (r["name"] or f"Person {r['id']}") for r in self.s.db.all(
+            f"SELECT id, name FROM people WHERE id IN ({','.join('?' * len(wanted)) or 'NULL'})", tuple(wanted))} if wanted else {}
+        facts = {r["id"]: r for r in self.s.db.all(
+            f"SELECT m.id, m.captured_at, m.date_source, ({FACE_COUNT_SQL}) AS clear_faces FROM media m WHERE m.id IN ({ph})",
+            tuple(ids))}
+        for item in items:
+            f = facts.get(int(item["id"]))
+            if f is None:
+                continue
+            why: dict = {"faces": f["clear_faces"],
+                         "date": {"value": f["captured_at"], "source": f["date_source"],
+                                  "reliable": f["date_source"] in RELIABLE_DATE_SOURCES}}
+            if wanted:
+                why["people"] = [{"id": p, "name": names.get(p, f"Person {p}")} for p in wanted if p in present.get(f["id"], [])]
+            signals = item.get("signals") or {}
+            visual = {k: v["rank"] for k, v in signals.items() if k != "recency" and isinstance(v, dict) and "rank" in v}
+            if visual:
+                why["visual_rank"] = visual
+            item["why"] = why
+
+    def _run(self, q: dict) -> dict:
         started = time.perf_counter()
         page = max(1, int(q.get("page") or 1))
         limit = max(1, min(int(q.get("limit") or 60), 200))
@@ -208,7 +273,6 @@ class HybridSearch:
         where, params = build_filters(q)
         where_sql = " AND ".join(where)
         warnings: list[str] = []
-        want = page * limit
 
         text = (q.get("text") or "").strip()
         sim_media = q.get("similar_media_id")
@@ -235,25 +299,28 @@ class HybridSearch:
             if warn:
                 warnings.append(warn)
             else:
-                ranked["text"] = self._ranked_from_space(space, vec, allowed, max(want * 3, 300), broad)
+                ranked["text"] = self._ranked_from_space(space, vec, allowed, CANDIDATE_POOL, broad)
         # Alternative phrasings (from the optional query rewriter): extra, lower-weight text signals.
         for index, phrase in enumerate([e.strip() for e in (q.get("expansions") or []) if e and e.strip()][:4]):
             space, vec, warn = self._text_vector(phrase)
             if not warn:
-                ranked[f"expansion_{index}"] = self._ranked_from_space(space, vec, allowed, max(want * 3, 300), broad)
+                ranked[f"expansion_{index}"] = self._ranked_from_space(space, vec, allowed, CANDIDATE_POOL, broad)
         if text:
-            caption_hits = self._caption_ranked(text, allowed, max(want * 3, 300))
+            caption_hits = self._caption_ranked(text, allowed, CANDIDATE_POOL)
             if caption_hits:
                 ranked["caption"] = caption_hits
+            ocr_hits = self._ocr_ranked(text, allowed, CANDIDATE_POOL)
+            if ocr_hits:
+                ranked["ocr"] = ocr_hits
         if sim_media is not None:
             space, vec, warn = self._media_vector(int(sim_media), (q.get("space_overrides") or {}).get("visual"))
             if warn:
                 warnings.append(warn)
             else:
-                pairs = self._ranked_from_space(space, vec, allowed, max(want * 3, 300) + 1, broad)
+                pairs = self._ranked_from_space(space, vec, allowed, CANDIDATE_POOL + 1, broad)
                 ranked["similar_media"] = [p for p in pairs if p[0] != int(sim_media)]
         if sim_face is not None:
-            pairs, warn = self._face_ranked(int(sim_face), allowed, max(want * 3, 300))
+            pairs, warn = self._face_ranked(int(sim_face), allowed, CANDIDATE_POOL)
             if warn:
                 warnings.append(warn)
             else:
@@ -312,6 +379,16 @@ class HybridSearch:
             return []
         keep = set(allowed.tolist()) if allowed is not None else None
         return [(r["media_id"], float(-r["score"])) for r in rows if keep is None or r["media_id"] in keep][:want]
+
+    def _ocr_ranked(self, text: str, allowed: Optional[np.ndarray], want: int) -> list[tuple[int, float]]:
+        """Full-text match on on-device Vision OCR text extracted from photos."""
+        try:
+            from .ocr import get_ocr_index
+
+            keep = set(allowed.tolist()) if allowed is not None else None
+            return get_ocr_index(self.s.config.data_dir).search(text, allowed=keep, limit=want)
+        except Exception:
+            return []
 
     def _alive(self, ids, where_sql, params) -> set[int]:
         ids = list(ids)

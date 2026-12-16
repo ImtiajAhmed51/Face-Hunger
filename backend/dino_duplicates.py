@@ -8,6 +8,8 @@ embedding space, with FAISS when installed (optional) and NumPy otherwise.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from collections import defaultdict
 from typing import Callable, Optional
 
@@ -31,15 +33,6 @@ def load_ignored_group_keys(db) -> set:
 
 
 
-def _try_faiss():
-    try:
-        import faiss
-
-        return faiss
-    except ImportError:
-        return None
-
-
 def backfill_embeddings(db, space, embedder, *, limit: int = 50, checkpoint: Optional[Callable] = None) -> dict:
     """Incrementally compute DINOv2 embeddings for media missing them in ``space``."""
     from .vectors.spaces import run_backfill
@@ -51,6 +44,8 @@ def backfill_embeddings(db, space, embedder, *, limit: int = 50, checkpoint: Opt
     else:
         result = run_backfill(space, embedder, max_items=limit, checkpoint=checkpoint or (lambda: None))
         filled, failed = result["embedded"], result["failed"]
+        if result.get("unreachable") and not filled:
+            errors.append(f"{result['unreachable']} file(s) could not be reached; is the drive connected?")
         if failed:
             errors = [f"{r['name']}: {r['last_error']}" for r in db.all(
                 """SELECT m.name, q.last_error FROM embedding_queue q JOIN media m ON m.id=q.media_id
@@ -64,6 +59,7 @@ def backfill_embeddings(db, space, embedder, *, limit: int = 50, checkpoint: Opt
         "filled": filled,
         "failed": failed,
         "remaining": int(remaining),
+        "unreachable": int(result.get("unreachable", 0)) if space is not None and embedder is not None else 0,
         "errors": errors,
         "dino": dino.status(),
     }
@@ -82,24 +78,36 @@ def _load_vectors(db, space) -> tuple[list[dict], np.ndarray]:
            ORDER BY m.id""",
         (space.key,),
     )
-    items = []
-    vectors = []
-    for r in rows:
-        try:
-            vec = space.file.read(r.pop("v_offset"), r.pop("v_sha"))
-            items.append(r)
-            vectors.append(vec / max(float(np.linalg.norm(vec)), 1e-12))
-        except Exception:
-            continue
-    if not vectors:
+    if not rows:
         return [], np.zeros((0, space.spec.dim), dtype=np.float32)
-    return items, np.stack(vectors, axis=0).astype(np.float32)
+    offsets = [r.pop("v_offset") for r in rows]
+    shas = [r.pop("v_sha") for r in rows]
+    # One read for every vector (was one file read and hash check per row).
+    ok, matrix = space.file.read_many(offsets, shas)
+    items = [r for r, good in zip(rows, ok) if good]
+    if not items:
+        return [], np.zeros((0, space.spec.dim), dtype=np.float32)
+    matrix = np.asarray(matrix, dtype=np.float32)
+    if len(matrix) != len(items):
+        matrix = matrix[np.asarray(ok, dtype=bool)]
+    matrix /= np.maximum(np.linalg.norm(matrix, axis=1, keepdims=True), 1e-12)
+    return items, matrix
 
 
 _group_cache: dict = {}
+_group_lock = threading.Lock()
+RECENT_SECONDS = 30.0
 
 
-def find_duplicate_groups(
+def find_duplicate_groups(db, space, **kwargs) -> list[dict]:
+    """Exact + near-duplicate groups (see _find_duplicate_groups). One computation at a time: a
+    request that arrives while the groups are being worked out waits and reuses that result instead
+    of starting a second identical pass that would slow both down."""
+    with _group_lock:
+        return _find_duplicate_groups(db, space, **kwargs)
+
+
+def _find_duplicate_groups(
     db,
     space,
     *,
@@ -142,6 +150,11 @@ def find_duplicate_groups(
     state = (str(getattr(db, "path", "")), getattr(space, "key", None), threshold, limit, len(all_rows),
              sum(r["id"] for r in all_rows), sum(1 for r in all_rows if r.get("content_hash")), vectors["n"], vectors["top"])
     cached = _group_cache.get("groups")
+    # While embeddings are still being added the state changes with every batch; reuse a result
+    # computed a moment ago for the same threshold instead of recomputing on every request.
+    if cached is not None and cached[0] != state and len(cached) > 2 and cached[0][:5] == state[:5] \
+            and time.monotonic() - cached[2] < RECENT_SECONDS:
+        state = cached[0]
     if cached is not None and cached[0] == state:
         by_id = {r["id"]: r for r in all_rows}
         return [{**{k: v for k, v in g.items() if k != "members"},
@@ -208,30 +221,17 @@ def find_duplicate_groups(
         max_sim[a] = max(max_sim[a], s)
         max_sim[b] = max(max_sim[b], s)
 
-    faiss = _try_faiss()
-    k = min(32, n)
-    if faiss is not None and n >= 32:
-        index = faiss.IndexFlatIP(matrix.shape[1])
-        index.add(matrix)
-        sims, idxs = index.search(matrix, k)
-        for i in range(n):
-            for j_pos in range(1, k):  # skip self at 0
-                link(i, int(idxs[i, j_pos]), float(sims[i, j_pos]))
-    elif n > 2048:
-        # Top-k neighbours with usearch's exact SIMD search; bounded memory, no O(n^2) matrix.
-        from usearch.index import search as usearch_search
-
-        matches = usearch_search(matrix, matrix, k, "cos", exact=True, threads=0)
-        keys, dists = np.asarray(matches.keys), np.asarray(matches.distances)
-        for i in range(n):
-            for j_pos in range(k):
-                link(i, int(keys[i, j_pos]), 1.0 - float(dists[i, j_pos]))
-    else:
-        # Dense cosine (matrix is L2-normalized -> IP = cosine)
-        sims = matrix @ matrix.T
-        rows, cols = np.nonzero(np.triu(sims >= threshold, k=1))
-        for i, j in zip(rows.tolist(), cols.tolist()):
-            link(i, j, float(sims[i, j]))
+    # Every pair at or above the threshold, in blocks: block x (itself and everything after it), so
+    # each pair is compared once and memory stays bounded. Fast BLAS matrix products; 14k vectors in seconds.
+    BLOCK = 1024
+    for start in range(0, n, BLOCK):
+        stop = min(n, start + BLOCK)
+        sims = matrix[start:stop] @ matrix[start:].T
+        rows_, cols_ = np.nonzero(sims >= threshold)
+        for r_, c_ in zip(rows_.tolist(), cols_.tolist()):
+            i, j = start + r_, start + c_
+            if j > i:
+                link(i, j, float(sims[r_, c_]))
 
     components: dict[int, list[int]] = defaultdict(list)
     for i in range(n):
@@ -269,5 +269,6 @@ def find_duplicate_groups(
             filtered.append(g)
     result = filtered[:limit]
     _group_cache["groups"] = (state, [{**{k: v for k, v in g.items() if k != "items"},
-                                       "members": [(it["id"], it.get("similarity")) for it in g["items"]]} for g in result])
+                                       "members": [(it["id"], it.get("similarity")) for it in g["items"]]} for g in result],
+                              time.monotonic())
     return result

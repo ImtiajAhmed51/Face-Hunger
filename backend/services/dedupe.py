@@ -4,9 +4,8 @@ Resolving a group soft-deletes the items not kept (database only). With
 ``free_space`` the originals of those items are also *moved* (never copied,
 re-encoded or deleted) into ``data_dir/duplicate-bin/<audit id>/`` with a
 manifest of their SHA-256. That frees exactly their size from the library
-folders; the bytes are released for good only when the user empties the bin
-from Cleanup. Undo moves every file back to its original path, verifies the
-hash, and clears ``deleted_at``.
+folders. Restore verifies each recovery copy and republishes it at the original
+path. Cleanup can release the retained copies once the originals are verified.
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -22,6 +22,7 @@ from typing import Optional
 import numpy as np
 
 from ..netlib import is_protected
+from .library import UndoError
 
 BURST_SECONDS = 2.0
 BURST_SIMILARITY = 0.80   # visual cosine (DINOv2) within a burst
@@ -174,24 +175,46 @@ class DedupeService:
                 "moved_bytes": sum(m["bytes"] for m in moved), "moved": len(moved)}
 
     def undo_moves(self, moved: list[dict]) -> None:
-        """Move binned originals back; refuses to overwrite anything now at the original path."""
+        """Publish verified copies without overwriting anything or consuming a recovery copy."""
         for m in moved:
             src, dest = Path(m["to"]), Path(m["from"])
-            if dest.exists():
-                if dest.is_file() and _sha256(dest) == m["sha256"]:
+            if not src.resolve().is_relative_to(self.bin_dir().resolve()) or src.is_symlink():
+                raise UndoError("The recorded copy is outside the duplicate bin")
+            if not any(dest.resolve().is_relative_to(root) for root in self.s.config.roots):
+                raise UndoError("The original folder is no longer allowed")
+            if is_protected(dest) or not dest.parent.is_dir():
+                raise UndoError("Reconnect the original writable library before restoring")
+            if dest.exists() or dest.is_symlink():
+                if not dest.is_symlink() and dest.is_file() and _sha256(dest) == m["sha256"]:
                     continue  # already back
-                raise FileExistsError(f"{dest} exists; refusing to overwrite it")
-            if not src.is_file():
-                raise FileNotFoundError(f"{src} is no longer in the duplicate bin")
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dest))
-            if _sha256(dest) != m["sha256"]:
-                raise ValueError(f"{dest} does not match its recorded hash")
-        folders = {Path(m["to"]).parent for m in moved}
-        for folder in folders:
-            remaining = [p for p in folder.iterdir() if p.name != "manifest.json"] if folder.exists() else []
-            if not remaining:
-                shutil.rmtree(folder, ignore_errors=True)
+                raise UndoError("A different file already exists at the original path")
+            if not src.is_file() or _sha256(src) != m["sha256"]:
+                raise UndoError("The duplicate bin lacks a verified recovery copy")
+            try:
+                with tempfile.TemporaryDirectory(prefix=".face-hunger-restore-", dir=dest.parent) as scratch:
+                    candidate = Path(scratch) / "original"
+                    shutil.copy2(src, candidate)
+                    if _sha256(candidate) != m["sha256"]:
+                        raise UndoError("The restored copy did not match the recorded checksum")
+                    with candidate.open("rb") as handle:
+                        os.fsync(handle.fileno())
+                    os.link(candidate, dest)  # atomic creation; fails if another file appeared
+            except OSError as exc:
+                raise UndoError("Could not safely publish the restored original") from exc
+
+    def restore_binned_media(self, conn, rows: list[dict]) -> None:
+        pending = {row["id"]: row["path"] for row in rows}
+        if not pending:
+            return
+        for entry in conn.execute("SELECT undo FROM audit_log WHERE action='duplicates.resolve' AND undone_at IS NULL ORDER BY id DESC"):
+            for item in json.loads(entry["undo"]).get("moved", []):
+                if pending.get(item["id"]) == item["from"]:
+                    self.undo_moves([item])
+                    del pending[item["id"]]
+            if not pending:
+                return
+        if any(not Path(path).is_file() for path in pending.values()):
+            raise UndoError("Some originals are unavailable. Reconnect the library before restoring.")
 
     def bin_usage(self) -> dict:
         folder = self.bin_dir()
@@ -209,21 +232,33 @@ class DedupeService:
         return {"bytes": size, "files": files}
 
     def empty_bin(self) -> dict:
-        """Permanently release the space (the only place duplicate resolution deletes files).
-        Binned items are marked purged in the audit log so they can no longer be undone."""
-        usage = self.bin_usage()
+        """Release retained copies only when all originals are present and verified."""
         folder = self.bin_dir()
-        ids = []
-        if folder.exists():
-            for sub in folder.iterdir():
-                if sub.is_dir() and sub.name.isdigit():
-                    ids.append(int(sub.name))
-            shutil.rmtree(folder)
-        if ids:
-            with self.db.connect() as conn:
-                conn.executemany("UPDATE audit_log SET undone_at=COALESCE(undone_at, 'purged') WHERE id=? AND action='duplicates.resolve'",
-                                 [(i,) for i in ids])
-        return {**usage, "groups": len(ids)}
+        with self.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            usage = self.bin_usage()
+            groups = list(folder.iterdir()) if folder.is_dir() else []
+            for sub in groups:
+                if sub.is_symlink() or not sub.is_dir() or not sub.name.isascii() or not sub.name.isdecimal():
+                    raise UndoError("The duplicate bin contains an unrecognized entry")
+                entry = conn.execute("SELECT undo FROM audit_log WHERE id=? AND action='duplicates.resolve'",
+                                     (int(sub.name),)).fetchone()
+                if entry is None:
+                    raise UndoError("The duplicate bin has an entry with no matching history")
+                moved = {Path(item["to"]): item for item in json.loads(entry["undo"]).get("moved", [])}
+                for copy in sub.iterdir():
+                    if copy.name == "manifest.json" and copy.is_file() and not copy.is_symlink():
+                        continue
+                    item = moved.get(copy)
+                    if item is None or copy.is_symlink() or not copy.is_file():
+                        raise UndoError("The duplicate bin contains an unrecognized recovery copy")
+                    original = Path(item["from"])
+                    if (is_protected(original) or original.is_symlink() or not original.is_file()
+                            or _sha256(original) != item["sha256"] or _sha256(copy) != item["sha256"]):
+                        raise UndoError("Restore and verify all originals before emptying the duplicate bin")
+            if groups:
+                shutil.rmtree(folder)
+            return {**usage, "groups": len(groups)}
 
 
 def undo_hook(service: DedupeService, conn, data: dict) -> None:

@@ -73,13 +73,16 @@ def read_header(raw: BinaryIO) -> tuple[dict, bytes]:
     blob = raw.read(size)
     try:
         header = json.loads(blob)
+        if not isinstance(header, dict):
+            raise IntegrityError("The package header is damaged")
         if header.get("version") != VERSION:
             raise PackageError(f"Unsupported package version {header.get('version')}; update Face Hunger to open it")
         if header.get("cipher") != "AES-256-GCM" or header.get("kdf") != "scrypt":
             raise PackageError("Unsupported package encryption")
         n, r, p = int(header["n"]), int(header["r"]), int(header["p"])
         # Refuse absurd KDF costs (a crafted header must not make us allocate gigabytes).
-        if not (1 << 10 <= n <= 1 << 20) or n & (n - 1) or not 1 <= r <= 16 or not 1 <= p <= 4:
+        if not (1 << 10 <= n <= 1 << 20) or n & (n - 1) or not 1 <= r <= 16 or not 1 <= p <= 4 \
+                or n * r > (1 << 20) or n * r * p > (1 << 21):
             raise IntegrityError("The package header is damaged")
         if not 1024 <= int(header["chunk_size"]) <= CHUNK:
             raise IntegrityError("The package header is damaged")
@@ -97,8 +100,10 @@ class DecryptedReader:
             salt = base64.b64decode(self.header["salt"])
             self._prefix = base64.b64decode(self.header["nonce_prefix"])
             check = base64.b64decode(self.header["check"])
-        except (ValueError, KeyError) as exc:
+        except (ValueError, KeyError, TypeError) as exc:
             raise IntegrityError("The package header is damaged") from exc
+        if not 8 <= len(salt) <= 64 or len(self._prefix) != 4:
+            raise IntegrityError("The package header is damaged")
         self._aes = AESGCM(_key(passphrase, salt, int(self.header["n"]), int(self.header["r"]), int(self.header["p"])))
         try:
             if self._aes.decrypt(self._prefix + b"\xff" * 8, check, MAGIC) != CHECK_PLAINTEXT:

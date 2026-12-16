@@ -1,7 +1,7 @@
 /* Design tokens: colour, type, radius, elevation, motion. Light + dark (data-theme). */
 @layer base {
   :root {
-    color-scheme: light;
+    color-scheme: light dark;
     /* Neutral canvas with translucent chrome; media remains the focal point. */
     --paper: #f1f3f7;
     --surface: #fffffff0;
@@ -101,8 +101,9 @@
     -moz-osx-font-smoothing: grayscale;
     letter-spacing: -0.01em;
   }
+  :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
   :root[data-theme="dark"] {
-    color-scheme: dark;
     --paper: #10131a;
     --surface: #202630ef;
     --sidebar: #191f29d4;

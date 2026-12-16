@@ -83,8 +83,11 @@ class LibraryWatcher:
             if lib.get("root_kind") == "network" or lib.get("status") == "offline":
                 continue
             root = Path(lib["path"])
-            if root.is_dir():
-                wanted[str(root.resolve())] = root
+            try:
+                if root.is_dir():
+                    wanted[str(root.resolve())] = root
+            except OSError as exc:
+                logger.debug("Skipping inaccessible library root %s: %s", root, exc)
         for key in list(self._watches):
             if key not in wanted:
                 self._observer.unschedule(self._watches.pop(key))

@@ -7,8 +7,9 @@ centroid-vs-centroid threshold either leaves the person split (threshold too hig
 different people (too low). This module combines several independent signals:
 
 1. Crop-level evidence. Every person is represented by up to 32 diverse, good crops (not just
-   a centroid). Two people are compared by their best crop pair, the mean of their top-3 crop
-   pairs, AND their centroids; all three must agree. Different people rarely satisfy all three.
+   a centroid). Two people are compared by the mean of their top-3 crop pairs AND their centroids;
+   both must agree. The single best crop pair is reported and adds to the ranking score, but it
+   is not a gate: one max over up to 1024 pairs is the noisiest of the three measures.
 2. Temporal continuity inside a video. When a tracker loses a face (turn, occlusion, cut) it
    starts a new person. If two people alternate in the SAME video, a few seconds apart, at the
    SAME place on screen, that is strong extra evidence; their similarity gets a small bonus.
@@ -35,18 +36,34 @@ from .clustering import ACTIVE
 from .embeddings import normalize
 from .engine import Engine
 
-# (best crop pair, mean of top-3 crop pairs, centroid) that must ALL be reached.
+# Minimum (best crop pair, mean of top-3 crop pairs, centroid) per level; best crop is reported only.
 LEVELS = {
     "conservative": (.62, .56, .50),
     "balanced": (.56, .50, .44),
     "aggressive": (.52, .46, .40),
 }
+# Thresholds above the face-level impostor floor F (99th percentile of known-different face pairs):
+# (best, top-3, centroid) = F + margin + level offset. Calibrated on a split test of 433 confirmed
+# people (each person's media split in two halves that must re-join; 30k different-person pairs):
+# F + (.10, .06, .02) re-joined 90% of halves, versus 66% with the old group-level floor.
+FLOOR_MARGIN = (.10, .06, .02)
+LEVEL_OFFSET = {"conservative": .04, "balanced": 0.0, "aggressive": -.03}
+CEILING = .78
+MIN_FLOOR_PAIRS = 200
 MAX_CROPS = 32
 MIN_QUALITY = .35
 MIN_DETECTION = .65
 MIN_BOX = 24
 TEMPORAL_GAP = 12.0       # seconds between two people's sightings in one video
 TEMPORAL_BONUS = .04
+# Shared frames tolerated between two profiles whose centroids are this alike (provably different,
+# co-occurring people measure <= ~0.40; one person split in two measures 0.75-0.86).
+SAME_FRAME_TOLERANCE = 2
+SAME_FRAME_SHARE = .02
+SAME_FRAME_CENTROID = .75
+# Two people that both hold faces the user confirmed are kept apart unless they are near-certainly one
+# person: the user's confirmations are the most trusted labels, and merging them can only be undone by hand.
+CONFIRMED_CENTROID = .70
 
 
 def _crop_ok(face) -> bool:
@@ -63,13 +80,15 @@ def _crop_ok(face) -> bool:
 
 
 class _Group:
-    __slots__ = ("id", "members", "vecs", "meta", "centroid", "keys", "names", "faces", "version", "name")
+    __slots__ = ("id", "members", "vecs", "meta", "centroid", "keys", "names", "faces", "version", "name", "confirmed", "core")
 
     def __init__(self, pid, name, face_count):
         self.id, self.members, self.faces, self.version = pid, [pid], face_count, 0
         self.names = {name.strip().lower()} if name and name.strip() else set()
         self.vecs, self.meta, self.keys, self.centroid = None, [], set(), None
         self.name = name or ""
+        self.confirmed = 0       # faces the user confirmed, over all merged members
+        self.core = None         # centroid of the founding person: a merged group must not drift away from it
 
 
 def _prune(vecs, meta):
@@ -109,49 +128,88 @@ def _evaluate(a, b, thresholds):
     best, top3 = float(flat[0]), float(flat[:3].mean())
     centroid = float(a.centroid @ b.centroid)
     bonus = TEMPORAL_BONUS if _temporal_link(a, b) else 0.0
-    ok = best + bonus >= best_t and top3 + bonus >= top3_t and centroid + bonus >= cen_t
+    ok = top3 + bonus >= top3_t and centroid + bonus >= cen_t
     score = .5 * top3 + .3 * best + .2 * centroid + bonus
     return ok, score, dict(best_crop=round(best, 3), top3=round(top3, 3), centroid=round(centroid, 3),
                            temporal=bool(bonus))
 
 
-def _impostor_floor(live, level, limit=400):
-    """Learn from the library itself: two people seen in the same frame are, by definition, different
-    individuals. How alike do such *known-different* pairs look? Merge thresholds are never allowed to
-    sit at or below that (99th percentile + margin), so the rule adapts to this library's lighting,
-    cameras and look-alike people."""
-    by_key = {}
-    for g in live.values():
-        for key in g.keys:
-            by_key.setdefault(key, []).append(g.id)
-    pairs = set()
-    for ids_ in by_key.values():
-        if len(ids_) > 1:
-            for i, a in enumerate(ids_[:6]):
-                for b in ids_[i + 1:6]:
-                    pairs.add((min(a, b), max(a, b)))
-    pairs = sorted(pairs)
-    if len(pairs) > limit:
-        pick = np.random.default_rng(0).choice(len(pairs), limit, replace=False)
-        pairs = [pairs[i] for i in pick]
-    rows = []
-    for a, b in pairs:
-        ga, gb = live[a], live[b]
-        cross = ga.vecs @ gb.vecs.T
-        flat = np.sort(cross, axis=None)[::-1]
-        rows.append((float(flat[0]), float(flat[:3].mean()), float(ga.centroid @ gb.centroid)))
+def _box_overlap(a, b) -> float:
+    ax, ay, aw, ah = a
+    bx, by, bw, bh = b
+    inter = max(0.0, min(ax + aw, bx + bw) - max(ax, bx)) * max(0.0, min(ay + ah, by + bh) - max(ay, by))
+    return inter / max(1e-9, aw * ah + bw * bh - inter)
+
+
+def face_impostor_floor(db, store, checkpoint=None, per_frame=6, per_media=4):
+    """99th percentile of the similarity between two faces seen in the same frame (known different people).
+
+    Measured face to face, not group to group: the best of 32x32 crop pairs of two groups is a max over
+    up to 1024 draws, which pushes the floor up with group size. Three kinds of frame break the
+    "same frame = different people" rule and are left out:
+    - two boxes on one face (overlap >= 0.3);
+    - collages, mirrors, split screens, before/after: any media where one person already appears twice
+      in a frame (on this library they held 783 of the 1199 same-frame pairs above 0.6);
+    - a single busy media cannot dominate: at most ``per_media`` pairs from each, chosen at random.
+    Returns (floor or None, number of pairs)."""
+    rows = db.all(
+        "SELECT f.id,f.media_id,f.timestamp,f.bbox,f.person_id,f.quality,f.detection,f.landmarks,"
+        "f.embedding_offset,f.embedding_sha,m.width,m.height FROM faces f JOIN media m ON m.id=f.media_id "
+        f"WHERE {ACTIVE} AND f.quality>={MIN_QUALITY} AND f.detection>={MIN_DETECTION} AND (f.media_id,"
+        "COALESCE(f.timestamp,-1)) IN (SELECT media_id,COALESCE(timestamp,-1) FROM faces WHERE deleted_at IS NULL "
+        "GROUP BY media_id,COALESCE(timestamp,-1) HAVING COUNT(*)>1) ORDER BY f.media_id,f.timestamp,f.quality DESC")
+    frames = {}
+    for face in rows:
+        frames.setdefault((face["media_id"], None if face["timestamp"] is None else round(face["timestamp"], 3)), []).append(face)
+    collage = set()
+    for (media, _), faces in frames.items():
+        people = [f["person_id"] for f in faces if f["person_id"] is not None]
+        if len(people) != len(set(people)):
+            collage.add(media)
+    by_media = {}
+    for n, ((media, _), faces) in enumerate(frames.items()):
+        if checkpoint and n % 500 == 0:
+            checkpoint()
+        if media in collage:
+            continue
+        faces = [f for f in faces if _crop_ok(f)][:per_frame]
+        for i, a in enumerate(faces):
+            for b in faces[i + 1:]:
+                if _box_overlap(json.loads(a["bbox"]), json.loads(b["bbox"])) < .3:
+                    by_media.setdefault(media, []).append((a, b))
+    rng = np.random.default_rng(0)
+    cache, sims = {}, []
+
+    def vector(face):
+        if face["id"] not in cache:
+            cache[face["id"]] = store.read(face["embedding_offset"], face["embedding_sha"])
+        return cache[face["id"]]
+
+    for pairs in by_media.values():
+        for i in rng.choice(len(pairs), min(per_media, len(pairs)), replace=False):
+            try:
+                sims.append(float(vector(pairs[i][0]) @ vector(pairs[i][1])))
+            except (ValueError, OSError):
+                continue
+    if len(sims) < MIN_FLOOR_PAIRS:
+        return None, len(sims)
+    return float(np.quantile(sims, .99)), len(sims)
+
+
+def thresholds_for(level, floor):
+    """(best crop, top-3, centroid) thresholds for a level, from the face-level impostor floor."""
     base = LEVELS[level]
-    if len(rows) < 8:
-        return base, len(rows)
-    q = np.quantile(np.asarray(rows), .99, axis=0)
-    return tuple(min(.78, max(b, float(v) + .02)) for b, v in zip(base, q)), len(rows)
+    if floor is None:                    # too few multi-face frames to learn from: the fixed minimums
+        return base
+    return tuple(min(CEILING, max(b, floor + m + LEVEL_OFFSET[level])) for b, m in zip(base, FLOOR_MARGIN))
 
 
 def plan(db, store, level="balanced", checkpoint=None):
     """Compute (without changing anything) the merges auto-identity would perform."""
     if level not in LEVELS:
         raise ValueError(f"level must be one of {', '.join(LEVELS)}")
-    stats = dict(people=0, grouped=0, merges=0, blocked_same_frame=0, blocked_user=0, blocked_names=0)
+    stats = dict(people=0, grouped=0, merges=0, blocked_same_frame=0, blocked_user=0, blocked_names=0,
+                 blocked_confirmed=0, blocked_drift=0)
     people = db.all("SELECT id,name,face_count FROM people WHERE face_count>0 AND centroid IS NOT NULL")
     stats["people"] = len(people)
     if len(people) < 2:
@@ -187,6 +245,10 @@ def plan(db, store, level="balanced", checkpoint=None):
         g = groups[pid]
         g.vecs, g.meta = _prune(np.stack(vecs).astype(np.float32), meta)
         g.centroid = normalize(np.mean(g.vecs, axis=0))
+        g.core = g.centroid
+    for row in db.all(f"SELECT f.person_id, COUNT(*) n FROM faces f JOIN media m ON m.id=f.media_id "
+                      f"WHERE f.person_id IN ({holders}) AND {ACTIVE} AND f.review_state='confirmed' GROUP BY f.person_id", ids):
+        groups[row["person_id"]].confirmed = int(row["n"])
 
     # Co-occurrence footprint of EVERY active face (cannot-link: one person cannot appear twice in a frame).
     for row in db.all(f"SELECT f.person_id,f.media_id,f.timestamp FROM faces f JOIN media m ON m.id=f.media_id "
@@ -201,8 +263,10 @@ def plan(db, store, level="balanced", checkpoint=None):
 
     live = {pid: g for pid, g in groups.items() if g.vecs is not None}
     stats["grouped"] = len(live)
-    thresholds, negatives = _impostor_floor(live, level)
-    stats["thresholds"] = [round(t, 3) for t in thresholds]       # best crop, top-3, centroid
+    floor, negatives = face_impostor_floor(db, store, checkpoint)
+    thresholds = thresholds_for(level, floor)
+    stats["thresholds"] = [round(t, 3) for t in thresholds]       # best crop (reported only), top-3, centroid
+    stats["impostor_floor"] = None if floor is None else round(floor, 3)
     stats["known_different_pairs"] = negatives
     heap, counter = [], 0
 
@@ -210,12 +274,24 @@ def plan(db, store, level="balanced", checkpoint=None):
         if a.names and b.names and not (a.names & b.names):
             stats["blocked_names"] += 1
             return True
+        if a.confirmed and b.confirmed and float(a.centroid @ b.centroid) < CONFIRMED_CENTROID:
+            stats["blocked_confirmed"] += 1
+            return True
+        # After several merges a group can drift: each new member must also match where each side began.
+        if min(float(b.centroid @ a.core), float(a.centroid @ b.core)) < thresholds[2]:
+            stats["blocked_drift"] += 1
+            return True
         if any(m in must_not.get(x, ()) for x in a.members for m in b.members):
             stats["blocked_user"] += 1
             return True
-        if a.keys & b.keys:
-            stats["blocked_same_frame"] += 1
-            return True
+        shared = len(a.keys & b.keys)
+        if shared:
+            # One person can appear twice in a frame only by accident (mirror, screen, a second box on
+            # one face). Tolerate a handful of such frames, but only for near-identical profiles.
+            few = shared <= max(SAME_FRAME_TOLERANCE, SAME_FRAME_SHARE * min(len(a.keys), len(b.keys)))
+            if not (few and float(a.centroid @ b.centroid) >= SAME_FRAME_CENTROID):
+                stats["blocked_same_frame"] += 1
+                return True
         return False
 
     def push(a, b):
@@ -256,6 +332,7 @@ def plan(db, store, level="balanced", checkpoint=None):
         keep.keys |= drop.keys
         keep.names |= drop.names
         keep.faces += drop.faces
+        keep.confirmed += drop.confirmed
         keep.version += 1
         del live[drop.id]
         for other in live.values():

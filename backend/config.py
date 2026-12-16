@@ -11,16 +11,26 @@ class ConfigError(ValueError):
     """Configuration that would stop the app from running correctly."""
 
 
+def default_frontend_dir() -> Path:
+    source_frontend = Path(__file__).resolve().parent.parent / "frontend"
+    if source_frontend.is_dir():
+        return source_frontend / "dist"
+    # The installed console entry point is run from the project root.
+    return Path.cwd() / "frontend" / "dist"
+
+
 class Config(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="LFS_", env_file=".env", extra="ignore", protected_namespaces=())
     data_dir: Path = Path("data")
     model_dir: Path = Path("models")
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = Field(8765, ge=1, le=65535)
+    tls_certfile: Path | None = None
+    tls_keyfile: Path | None = None
     allowed_roots: str = ""
     # Extra host names the app may be reached by (";"-separated). IP addresses and localhost always work.
     allowed_hosts: str = ""
-    frontend_dir: Path = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+    frontend_dir: Path = Field(default_factory=default_frontend_dir)
     # Optional ONNX models (scripts/fetch_models.py): unload after this many idle seconds.
     model_idle_seconds: float = Field(300.0, ge=5, le=86400)
     dino_variant: Literal["small", "base"] = "small"
@@ -29,6 +39,15 @@ class Config(BaseSettings):
     face_min_size: int = Field(24, ge=4, le=128)
     face_provider: Literal["auto", "cpu", "coreml"] = "auto"
     face_inference_threads: int = Field(2, ge=1, le=8)
+    # Drop detections whose raw (pre-L2) recognition embedding is weaker than this: non-face crops
+    # (skin, hands, fabric, background) score far lower than real faces. Measured with the r50
+    # recognizers: real faces 1st pct ~17, random non-face crops 99th pct ~16.6. 0 disables.
+    face_min_embedding_norm: float = Field(16.0, ge=0, le=40)
+    # Face recognition ONNX file inside <model_dir>/buffalo_l (e.g. your own hunger_face_app.onnx).
+    # Changing it needs a fresh LFS_DATA_DIR: embeddings from different models can't be mixed.
+    face_recognizer: str = Field("w600k_r50.onnx", pattern=r"^[A-Za-z0-9_.-]+\.onnx$")
+    # Face detection uses RetinaFace (ResNet-50) only: this ONNX file inside <model_dir>/buffalo_l.
+    face_detector: str = Field("retinaface_r50.onnx", pattern=r"^[A-Za-z0-9_.-]+\.onnx$")
     # Watch library folders and index new files within seconds.
     watch: bool = True
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"

@@ -1,6 +1,7 @@
 @charset "UTF-8";
-/* Layer order is declared once here; each file fills its layer. */
-@layer reset, base, components, responsive, compact, appearance, accessibility;
+/* Layer order is declared once here; accessibility always wins over app-theme layers.
+ * Uses `app-theme` (not `theme`) to avoid colliding with Tailwind v4's `@layer theme`. */
+@layer reset, base, components, responsive, compact, appearance, app-theme, accessibility;
 
 @import "./tokens.css";
 @import "./base.css";
@@ -10,6 +11,12 @@
 @import "./components/features.css";
 @import "./components/virtual.css";
 @import "./responsive.css";
-@import "./accessibility.css";
 @import "./compact.css";
 @import "./components/duplicates-motion.css";
+@import "../photos-theme.css" layer(app-theme);
+@import "../liquid-glass.css" layer(app-theme);
+@import "../photos-ui.css" layer(app-theme);
+@import "../gallery-design.css" layer(app-theme);
+@import "./library-materials.css" layer(app-theme);
+@import "./motion.css" layer(app-theme);
+@import "./accessibility.css";

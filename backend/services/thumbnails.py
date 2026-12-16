@@ -1,17 +1,38 @@
-"""Face thumbnail fallbacks."""
+"""Thumbnail cache and preview helpers."""
 
 from __future__ import annotations
 
-import io
 import hashlib
+import io
 import json
+import re
 import threading
-from contextlib import contextmanager
+import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi.responses import FileResponse
+
+
+def new_face_crop(data_dir: Path, face_id: int) -> Path:
+    return data_dir / "thumbnails" / f"face-{face_id}-{uuid4().hex}.jpg"
+
+
+def recorded_face_crop(data_dir: Path, face_id: int, thumbnail: str | None) -> Path | None:
+    """Resolve only a crop recorded for this ID inside the managed cache."""
+    if not thumbnail:
+        return None
+    directory = Path(data_dir) / "thumbnails"
+    name = Path(thumbnail).name
+    if not re.fullmatch(rf"face-{face_id}(?:-[0-9a-f]{{32}})?\.jpg", name):
+        return None
+    crop = directory / name
+    if directory.resolve() != directory or crop.is_symlink():
+        return None
+    return crop
 
 
 def _placeholder_face_jpeg() -> bytes:
@@ -29,7 +50,10 @@ def _serve_face_thumb_file(path: Path):
             return FileResponse(
                 path,
                 media_type="image/jpeg",
-                headers={"Cache-Control": "public, max-age=86400, immutable"},
+                # Not immutable: face ids restart after a fresh scan and re-indexing rewrites a face's
+                # crop in place, so /api/faces/<id>/thumbnail can change. The browser revalidates
+                # (a cheap 304 via ETag/Last-Modified) instead of showing a stale face.
+                headers={"Cache-Control": "private, no-cache"},
             )
     except OSError:
         pass
@@ -87,6 +111,61 @@ def _grid_preview(path: str, modified_ns: int, size: int) -> bytes:
 
 def grid_preview(path: Path, size: int) -> bytes:
     return _grid_preview(str(path), path.stat().st_mtime_ns, size)
+
+
+def video_cover_path(data_dir: Path, row: dict, version: int = 2) -> Path:
+    revision = hashlib.sha256(str(row["text_generation"]).encode()).hexdigest()[:20]
+    return data_dir / "thumbnails" / f"video-cover-v{version}-{row['id']}-{revision}.jpg"
+
+
+@lru_cache(maxsize=64)
+def _recent_video_cover(source: Path, size: int, modified_ns: int, duration: float | None,
+                        face_timestamp: float | None, scene_timestamp: float | None, minute: int) -> bytes | None:
+    # The file signature and time bucket let failed/uncacheable previews retry later.
+    from ..media_processing import video_cover_jpeg
+
+    return video_cover_jpeg(source, duration, face_timestamp, scene_timestamp)
+
+
+def cache_video_cover(path: Path, source: Path, duration: float | None,
+                      face_timestamp: float | None, scene_timestamp: float | None) -> bool:
+    from ..media_processing import write_thumbnail
+
+    try:
+        before = source.stat()
+        jpeg = _recent_video_cover(source, before.st_size, before.st_mtime_ns, duration,
+                                   face_timestamp, scene_timestamp, int(time.monotonic() // 60))
+        if not jpeg:
+            return False
+        after = source.stat()
+        if (before.st_ino, before.st_mtime_ns, before.st_size) != (after.st_ino, after.st_mtime_ns, after.st_size):
+            return False
+        write_thumbnail(path, jpeg)
+        return True
+    except OSError:
+        return False
+
+
+@lru_cache(maxsize=128)
+def _usable_legacy_video_cover(path: Path, modified_ns: int) -> bool:
+    import numpy as np
+    from PIL import Image
+
+    from ..media_processing import video_cover_score
+
+    try:
+        with Image.open(path) as image:
+            image.thumbnail((128, 128))
+            return video_cover_score(np.asarray(image.convert("RGB"))[:, :, ::-1]) > 0
+    except (OSError, ValueError):
+        return False
+
+
+def usable_legacy_video_cover(path: Path) -> bool:
+    try:
+        return _usable_legacy_video_cover(path, path.stat().st_mtime_ns)
+    except OSError:
+        return False
 
 
 # Striped locks keep memory bounded even when many unique IDs are requested.

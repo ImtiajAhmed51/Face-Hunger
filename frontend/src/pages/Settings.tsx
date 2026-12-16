@@ -1,6 +1,9 @@
+import { ReviewPage } from "../components/review/ReviewPage";
+import { MediaFilterRail } from "../components/MediaFilterRail";
+import { saveSettings } from "../queryClient";
 import { Button } from "@/components/primitives/button";
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { bytes, mutate } from "../api";
 import { useAction, useApp } from "../context";
 import { useResource } from "../hooks";
@@ -8,21 +11,21 @@ import type {
   Engine,
   Exclusion,
   Settings as SettingsData,
-  Theme,
 } from "../types";
-import { Icon } from "../components/Icon";
+import { Icon, type IconName } from "../components/Icon";
 import { JobCard } from "../components/JobCard";
 import { Libraries } from "../components/Libraries";
-import { MediaViewer } from "../components/MediaViewer";
+import { useViewer } from "../contexts/ViewerContext";
+import { ViewerAccess } from "../components/ViewerAccess";
 import {
   Badge,
   ConfirmDialog,
+  Dialog,
   ErrorNotice,
-  Loading,
-  PageHeader,
+  GallerySkeleton,
 } from "../components/ui";
 import { EngineStatus } from "./Home";
-import { useT } from "../i18n";
+import { undoAudit } from "../audit";
 
 type AutotuneReport = {
   threshold: number;
@@ -33,8 +36,8 @@ type AutotuneReport = {
   n_samples: number;
 };
 
-function Preferences({ settings }: { settings: SettingsData }) {
-  const [draft, setDraft] = useState({
+function preferenceValues(settings: SettingsData) {
+  return {
     matching_threshold: settings.matching_threshold,
     review_threshold: settings.review_threshold,
     detection_size: settings.detection_size,
@@ -42,58 +45,67 @@ function Preferences({ settings }: { settings: SettingsData }) {
     adaptive_video: settings.adaptive_video ?? true,
     theme: settings.theme,
     dino_similarity_threshold: settings.dino_similarity_threshold ?? 0.92,
-  });
+    video_min_sharpness: settings.video_min_sharpness ?? 45,
+    video_min_face_px: settings.video_min_face_px ?? 48,
+  };
+}
+
+function Preferences({ settings }: { settings: SettingsData }) {
+  const saved = preferenceValues(settings);
+  const [changes, setChanges] = useState<Partial<ReturnType<typeof preferenceValues>>>({});
+  const draft = { ...saved, ...changes };
   const action = useAction();
   const autotune = useAction();
   const { setTheme, notify } = useApp();
-  // Settings are re-fetched in the background (job progress, other screens). Only a real change of the
-  // saved values may reset the form; otherwise a choice made here would snap back before it is saved.
-  const saved = JSON.stringify([settings.matching_threshold, settings.review_threshold, settings.detection_size,
-    settings.video_interval, settings.adaptive_video ?? true, settings.theme, settings.dino_similarity_threshold ?? 0.92]);
-  useEffect(
-    () =>
-      setDraft({
-        matching_threshold: settings.matching_threshold,
-        review_threshold: settings.review_threshold,
-        detection_size: settings.detection_size,
-        video_interval: settings.video_interval,
-    adaptive_video: settings.adaptive_video ?? true,
-        theme: settings.theme,
-        dino_similarity_threshold: settings.dino_similarity_threshold ?? 0.92,
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [saved],
-  );
-  const dirty = Object.entries(draft).some(
-    ([key, value]) => settings[key as keyof typeof draft] !== value,
-  );
+  const dirty = Object.entries(changes).some(([key, value]) => saved[key as keyof typeof saved] !== value);
+  function setPreference<K extends keyof typeof saved>(key: K, value: (typeof saved)[K]) {
+    setChanges(current => {
+      const next = { ...current };
+      if (saved[key] === value) delete next[key];
+      else next[key] = value;
+      return next;
+    });
+  }
   return (
-    <form
-      className="settings-section"
-      onSubmit={async (event) => {
+    <form className="settings-section settings-preferences"
+      onSubmit={(event) => {
         event.preventDefault();
-        if (
-          await action.run(
-            () => mutate("/settings", draft, "PATCH"),
-            "Preferences saved.",
-          )
-        )
-          setTheme(draft.theme);
-      }}
-    >
+        if (!dirty) return;
+        void action.run(async () => {
+          const updated = await saveSettings(changes);
+          if (changes.theme !== undefined) setTheme(updated.theme);
+          setChanges({});
+        }, "Preferences saved.");
+      }}>
       <div className="section-heading">
-        <div>
-          <p className="eyebrow">FINE-TUNE YOUR COLLECTION</p>
-          <h2>Recognition & appearance</h2>
-        </div>
+        <h2 tabIndex={-1} id="recognition-heading">Preferences</h2>
         <Button
+          type="submit"
           className="button primary small"
           disabled={!dirty || action.busy}
         >
           {action.busy ? "Saving..." : "Save changes"}
         </Button>
       </div>
-      <div className="settings-fields">
+      <fieldset className="settings-fields preference-controls" disabled={action.busy}>
+        <fieldset className="theme-fieldset">
+          <legend>Appearance</legend>
+          <div className="theme-options">
+            {([
+              ["light", "Light", "sun"],
+              ["dark", "Dark", "moon"],
+              ["system", "System", "monitor"],
+            ] as const).map(([theme, label, icon]) => (
+              <label key={theme} className={`theme-option${draft.theme === theme ? " active" : ""}`}>
+                <input type="radio" name="theme" value={theme} checked={draft.theme === theme}
+                  onChange={() => setPreference("theme", theme)} />
+                <Icon name={icon} size={16} />
+                {label}
+              </label>
+            ))}
+          </div>
+          <p className="muted small-text">System follows your device. Save changes to apply your appearance.</p>
+        </fieldset>
         <div className="setting-row">
           <div>
             <label htmlFor="matching-threshold">Matching threshold</label>
@@ -102,195 +114,172 @@ function Preferences({ settings }: { settings: SettingsData }) {
               more conservative.
             </p>
           </div>
-          <div className="range-control">
-            <input
-              id="matching-threshold"
-              type="range"
-              min="0.3"
-              max="0.8"
-              step="0.01"
-              value={draft.matching_threshold}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  matching_threshold: Number(event.target.value),
-                }))
+          <div className="setting-controls">
+            <div className="range-control">
+              <input
+                id="matching-threshold"
+                type="range"
+                min="0.3"
+                max="0.8"
+                step="0.01"
+                value={draft.matching_threshold}
+                onChange={(event) =>
+                  setPreference("matching_threshold", Number(event.target.value))
+                }
+              />
+              <output htmlFor="matching-threshold">
+                {draft.matching_threshold.toFixed(2)}
+              </output>
+            </div>
+            <Button
+              type="button"
+              className="button small"
+              disabled={autotune.busy}
+              onClick={() =>
+                void autotune.run(async () => {
+                  const report = await mutate<AutotuneReport>(
+                    "/settings/autotune",
+                    {},
+                    "POST",
+                  );
+                  notify(
+                    `Threshold tuned to ${report.threshold.toFixed(2)} from ${report.n_samples} reviewed faces (precision ${(report.precision * 100).toFixed(0)}%, recall ${(report.recall * 100).toFixed(0)}%).`,
+                  );
+                })
               }
-            />
-            <output htmlFor="matching-threshold">
-              {draft.matching_threshold.toFixed(2)}
-            </output>
+            >
+              {autotune.busy ? "Tuning..." : "Auto-tune from reviews"}
+            </Button>
           </div>
-          <Button
-            type="button"
-            className="button small"
-            disabled={autotune.busy}
-            onClick={() =>
-              void autotune.run(async () => {
-                const report = await mutate<AutotuneReport>(
-                  "/settings/autotune",
-                  {},
-                  "POST",
-                );
-                notify(
-                  `Threshold tuned to ${report.threshold.toFixed(2)} from ${report.n_samples} reviewed faces (precision ${(report.precision * 100).toFixed(0)}%, recall ${(report.recall * 100).toFixed(0)}%).`,
-                );
-              })
-            }
-          >
-            {autotune.busy ? "Tuning..." : "Auto-tune from reviews"}
-          </Button>
           <ErrorNotice error={autotune.error} />
         </div>
-        <div className="setting-row">
-          <div>
-            <label htmlFor="review-threshold">Review threshold</label>
-            <p>Matches below this confidence need a human check.</p>
-          </div>
-          <div className="range-control">
-            <input
-              id="review-threshold"
-              type="range"
-              min="0.4"
-              max="0.95"
-              step="0.01"
-              value={draft.review_threshold}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  review_threshold: Number(event.target.value),
-                }))
-              }
-            />
-            <output htmlFor="review-threshold">
-              {draft.review_threshold.toFixed(2)}
-            </output>
-          </div>
-        </div>
-        <div className="setting-row">
-          <div>
-            <label htmlFor="dino-threshold">Duplicate similarity</label>
-            <p>
-              DINOv2 cosine similarity for near-duplicate media. Higher is
-              stricter (fewer groups). Default 0.92.
-            </p>
-          </div>
-          <div className="range-control">
-            <input
-              id="dino-threshold"
-              type="range"
-              min="0.7"
-              max="0.99"
-              step="0.01"
-              value={draft.dino_similarity_threshold}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  dino_similarity_threshold: Number(event.target.value),
-                }))
-              }
-            />
-            <output htmlFor="dino-threshold">
-              {draft.dino_similarity_threshold.toFixed(2)}
-            </output>
-          </div>
-        </div>
-        <div className="setting-row">
-          <div>
-            <label htmlFor="detection-size">Detection size</label>
-            <p>
-              Larger images can find smaller faces, but take more processing
-              time.
-            </p>
-          </div>
-          <select
-            id="detection-size"
-            value={draft.detection_size}
-            onChange={(event) =>
-              setDraft((current) => ({
-                ...current,
-                detection_size: Number(event.target.value) as 320 | 640 | 960,
-              }))
-            }
-          >
-            <option value="320">320 px · faster</option>
-            <option value="640">640 px · balanced</option>
-            <option value="960">960 px · more detail</option>
-          </select>
-        </div>
-        <div className="setting-row">
-          <div>
-            <label htmlFor="video-interval">Video sampling interval</label>
-            <p>
-              Seconds between sampled frames. A shorter interval finds more
-              moments.
-            </p>
-          </div>
-          <div className="suffix-input">
-            <input
-              id="video-interval"
-              type="number"
-              min="1"
-              max="30"
-              step="1"
-              required
-              value={draft.video_interval}
-              onChange={(event) =>
-                setDraft((current) => ({
-                  ...current,
-                  video_interval: Number(event.target.value),
-                }))
-              }
-            />
-            <span>seconds</span>
-          </div>
-        </div>
-        <div className="setting-row">
-          <div>
-            <label htmlFor="adaptive-video">Adaptive video sampling</label>
-            <p>Sample more often during motion. Turn off for a steady interval and less inference work.
-              For faster scans, a 5–8 second interval uses fewer frames but can miss brief appearances.
-              Finish the current scan before changing these settings.</p>
-          </div>
-          <input id="adaptive-video" type="checkbox" checked={draft.adaptive_video}
-            onChange={event => setDraft(current => ({ ...current, adaptive_video: event.target.checked }))} />
-        </div>
-        <fieldset className="theme-fieldset">
-          <legend>Make yourself at home</legend>
-          <p className="muted">
-            Choose your preferred appearance. System follows your device.
-          </p>
-          <div className="theme-options">
-            {(["light", "dark", "system"] as Theme[]).map((theme) => (
-              <label
-                className={`theme-option theme-${theme} ${draft.theme === theme ? "active" : ""}`}
-                key={theme}
+        <details className="settings-advanced">
+          <summary>Advanced recognition & video tuning</summary>
+          <div className="settings-fields">
+            <div className="setting-row">
+              <div>
+                <label htmlFor="review-threshold">Review threshold</label>
+                <p>Matches below this confidence need a human check.</p>
+              </div>
+              <div className="range-control">
+                <input
+                  id="review-threshold"
+                  type="range"
+                  min="0.4"
+                  max="0.95"
+                  step="0.01"
+                  value={draft.review_threshold}
+                  onChange={(event) =>
+                    setPreference("review_threshold", Number(event.target.value))
+                  }
+                />
+                <output htmlFor="review-threshold">
+                  {draft.review_threshold.toFixed(2)}
+                </output>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="dino-threshold">Duplicate similarity</label>
+                <p>
+                  DINOv2 cosine similarity for near-duplicate media. Higher is
+                  stricter (fewer groups). Default 0.92.
+                </p>
+              </div>
+              <div className="range-control">
+                <input
+                  id="dino-threshold"
+                  type="range"
+                  min="0.7"
+                  max="0.99"
+                  step="0.01"
+                  value={draft.dino_similarity_threshold}
+                  onChange={(event) =>
+                    setPreference("dino_similarity_threshold", Number(event.target.value))
+                  }
+                />
+                <output htmlFor="dino-threshold">
+                  {draft.dino_similarity_threshold.toFixed(2)}
+                </output>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="detection-size">Detection size</label>
+                <p>
+                  Larger images can find smaller faces, but take more processing
+                  time.
+                </p>
+              </div>
+              <select
+                id="detection-size"
+                value={draft.detection_size}
+                onChange={(event) =>
+                  setPreference("detection_size", Number(event.target.value) as 320 | 640 | 960)
+                }
               >
-                <span className="theme-preview">
-                  <i />
-                  <span>
-                    <b />
-                    <b />
-                    <b />
-                  </span>
-                </span>
-                <span>
-                  <input
-                    type="radio"
-                    name="theme"
-                    value={theme}
-                    checked={draft.theme === theme}
-                    onChange={() =>
-                      setDraft((current) => ({ ...current, theme }))
-                    }
-                  />
-                  {theme[0].toUpperCase() + theme.slice(1)}
-                </span>
-              </label>
-            ))}
+                <option value="320">320 px · faster</option>
+                <option value="640">640 px · balanced</option>
+                <option value="960">960 px · more detail</option>
+              </select>
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="video-interval">Video sampling interval</label>
+                <p>
+                  Seconds between sampled frames. A shorter interval finds more
+                  moments.
+                </p>
+              </div>
+              <div className="suffix-input">
+                <input
+                  id="video-interval"
+                  type="number"
+                  min="1"
+                  max="30"
+                  step="1"
+                  required
+                  value={draft.video_interval}
+                  onChange={(event) =>
+                    setPreference("video_interval", Number(event.target.value))
+                  }
+                />
+                <span>seconds</span>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="adaptive-video">Adaptive video sampling</label>
+                <p>Sample more often during motion on videos without direct keyframe extraction.</p>
+              </div>
+              <input id="adaptive-video" type="checkbox" checked={draft.adaptive_video}
+                onChange={event => setPreference("adaptive_video", event.target.checked)} />
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="video-sharpness">Skip blurred video faces</label>
+                <p>Faces from blurred or shaky video frames are skipped so they do not pull wrong people together.</p>
+              </div>
+              <div className="range-control">
+                <input id="video-sharpness" type="range" min="0" max="120" step="5" value={draft.video_min_sharpness}
+                  onChange={event => setPreference("video_min_sharpness", Number(event.target.value))} />
+                <output htmlFor="video-sharpness">{draft.video_min_sharpness === 0 ? "Off" : draft.video_min_sharpness}</output>
+              </div>
+            </div>
+            <div className="setting-row">
+              <div>
+                <label htmlFor="video-face-px">Smallest video face</label>
+                <p>Faces smaller than this in a video frame are skipped.</p>
+              </div>
+              <div className="suffix-input">
+                <input id="video-face-px" type="number" min="24" max="200" step="4" required value={draft.video_min_face_px}
+                  onChange={event => setPreference("video_min_face_px", Number(event.target.value))} />
+                <span>px</span>
+              </div>
+            </div>
           </div>
-        </fieldset>
-      </div>
+        </details>
+      </fieldset>
       <p className="small-text muted">
         Recognition settings apply to subsequent processing. Existing
         corrections are not changed by saving preferences.
@@ -303,23 +292,21 @@ function Preferences({ settings }: { settings: SettingsData }) {
 function Exclusions() {
   const resource = useResource<{ items: Exclusion[] }>("/exclusions");
   const action = useAction();
-  const [viewer, setViewer] = useState<number | null>(null);
+  const viewer = useViewer();
   return (
-    <section className="settings-section">
+    <section className="settings-section" aria-labelledby="exclusions-heading">
       <div className="section-heading">
         <div>
-          <p className="eyebrow">YOUR CORRECTIONS, YOUR CONTROL</p>
-          <h2>Excluded matches</h2>
+          <h2 tabIndex={-1} id="exclusions-heading">Excluded matches</h2>
+          <p className="muted">
+            Hide a person-media match from default results without deleting faces or files.
+          </p>
         </div>
         <Badge>{resource.data?.items.length ?? 0}</Badge>
       </div>
-      <p className="muted">
-        Exclusions hide a person-media match from default results, without
-        deleting faces or files. Search can include excluded matches.
-      </p>
       <ErrorNotice error={resource.error} retry={resource.reload} />
       {resource.loading && !resource.data ? (
-        <Loading label="Loading exclusions" />
+        <GallerySkeleton label="Loading exclusions" />
       ) : resource.data && !resource.data.items.length ? (
         <p className="settings-empty">
           No excluded matches. Exclude a match from a face's actions or a
@@ -338,7 +325,7 @@ function Exclusions() {
                 </Link>
                 <Button
                   className="text-link filename-link"
-                  onClick={() => setViewer(item.media_id)}
+                  onClick={() => viewer.openIds(null, item.media_id)}
                 >
                   {item.name}
                 </Button>
@@ -365,9 +352,7 @@ function Exclusions() {
           ))}
         </div>
       )}
-      {viewer !== null && (
-        <MediaViewer id={viewer} onClose={() => setViewer(null)} />
-      )}
+
     </section>
   );
 }
@@ -398,10 +383,60 @@ const maintenance = {
     title: "Reset database",
     confirm: "RESET DATABASE",
     description:
-      "Remove the local database contents, including libraries, identities, and corrections. This cannot be undone. Original files remain untouched; add your libraries and scan again to rebuild.",
+      "Prepare an empty library for the next app restart. Face Hunger keeps the previous local database and recovery files in its backups folder. Your originals stay where they are.",
     label: "Reset database",
   },
 } as const;
+
+type SectionKey = "general" | "indexing" | "access" | "exclusions" | "maintenance";
+
+const SECTIONS: { key: SectionKey; label: string; icon: IconName }[] = [
+  { key: "general", label: "General", icon: "settings" },
+  { key: "indexing", label: "Indexing & AI", icon: "spark" },
+  { key: "access", label: "Access & LAN", icon: "shield" },
+  { key: "exclusions", label: "Exclusions", icon: "eye" },
+  { key: "maintenance", label: "Maintenance", icon: "cleanup" },
+];
+
+function StorageCards({ settings }: { settings?: SettingsData }) {
+  return (
+    <>
+      {settings && (
+        <section className="storage-card">
+          <h2>Storage &amp; diagnostics</h2>
+          <dl className="metadata">
+            <div>
+              <dt>Database</dt>
+              <dd>{bytes(settings.storage_bytes?.database ?? NaN)}</dd>
+            </div>
+            <div>
+              <dt>Embeddings</dt>
+              <dd>{bytes(settings.storage_bytes?.embeddings ?? NaN)}</dd>
+            </div>
+            <div>
+              <dt>Thumbnails</dt>
+              <dd>{bytes(settings.storage_bytes?.thumbnails ?? NaN)}</dd>
+            </div>
+          </dl>
+          <div className="inline-actions settings-actions-row">
+            <Link className="button small" to="/storage"><Icon name="drive" size={15} />Storage details</Link>
+            <Link className="button small" to="/health"><Icon name="shield" size={15} />Health &amp; backups</Link>
+          </div>
+        </section>
+      )}
+      <section className="storage-card">
+        <h2>Export &amp; tools</h2>
+        <p className="small-text muted">
+          Organize media into per-person folders or export curated face datasets.
+        </p>
+        <div className="inline-actions settings-actions-row">
+          <Link className="button small" to="/person-folders"><Icon name="folder" size={15} />Person folders</Link>
+          <Link className="button small" to="/dataset"><Icon name="download" size={15} />Face dataset</Link>
+        </div>
+      </section>
+    </>
+  );
+}
 
 export function Settings() {
   const resource = useResource<SettingsData>("/settings");
@@ -409,151 +444,217 @@ export function Settings() {
   const [operation, setOperation] = useState<keyof typeof maintenance | null>(
     null,
   );
-  const [reconcile, setReconcile] = useState(false);
-  const { job, setTheme } = useApp();
+  const { job } = useApp();
+  const [params, setParams] = useSearchParams();
+  const section: SectionKey =
+    SECTIONS.find((s) => s.key === params.get("section"))?.key ?? "general";
+  const setSection = (key: SectionKey) =>
+    setParams(
+      (p) => {
+        const next = new URLSearchParams(p);
+        next.set("section", key);
+        return next;
+      },
+      { replace: true },
+    );
+  const access = section === "access";
+  useEffect(() => {
+    if (!access) return;
+    const frame = requestAnimationFrame(() => {
+      const heading = document.getElementById("viewer-access-heading");
+      heading?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [access, resource.loading, engine.loading]);
   const active = !!job && ["running", "queued", "paused"].includes(job.status);
   useEffect(() => {
     if (engine.data?.state !== "loading") return;
     const timer = setTimeout(engine.reload, 2000);
     return () => clearTimeout(timer);
   }, [engine.data]);
+  const storageTotal = resource.data?.storage_bytes
+    ? (resource.data.storage_bytes.database ?? 0) +
+      (resource.data.storage_bytes.embeddings ?? 0) +
+      (resource.data.storage_bytes.thumbnails ?? 0)
+    : null;
+  const activeSectionMeta = SECTIONS.find((s) => s.key === section);
+
   return (
-    <>
-      <PageHeader
-        eyebrow="THIS IS YOUR SPACE"
-        title="Make room, your way."
-        description="Manage your local libraries, recognition engine, and the little details."
-      />
+    <ReviewPage
+      className="review-hub-page settings-hub-page"
+      title="Settings"
+      stats={
+        (engine.data || storageTotal !== null || active) && (
+          <div className="photos-hero-stats" aria-label="Settings summary">
+            {engine.data && (
+              <span className="photos-stat-pill">
+                <strong>{engine.data.state === "ready" ? "Ready" : engine.data.state}</strong> Engine
+              </span>
+            )}
+            {storageTotal !== null && (
+              <span className="photos-stat-pill">
+                <strong>{bytes(storageTotal)}</strong> Local index
+              </span>
+            )}
+            {active && job && (
+              <span className="photos-stat-pill">
+                <strong>{job.status}</strong> Scan
+              </span>
+            )}
+          </div>
+        )
+      }
+      action={
+        <>
+          <Link className="button photos-organize" to="/storage">
+            <Icon name="drive" size={16} />
+            Storage
+          </Link>
+          <Link className="button photos-organize" to="/health">
+            <Icon name="shield" size={16} />
+            Health
+          </Link>
+        </>
+      }
+      rail={
+        <MediaFilterRail
+          label="Settings sections"
+          selected={section}
+          choices={SECTIONS.map(({ key, label, icon }) => ({ key, label, icon }))}
+          onSelect={(key) => {
+            const next = SECTIONS.find((item) => item.key === key);
+            if (next) setSection(next.key);
+          }}
+        />
+      }
+    >
       <ErrorNotice error={resource.error} retry={resource.reload} />
       {resource.loading && !resource.data && (
-        <Loading label="Loading local settings" />
+        <GallerySkeleton label="Loading local settings" />
       )}
-      <div className="settings-layout">
-        <div className="settings-primary">
-          <Libraries />
-          <section className="settings-section">
-            <div className="section-heading">
-              <div>
-                <p className="eyebrow">EVERYTHING RUNS HERE</p>
-                <h2>Indexing & local engine</h2>
+      <section className="settings-panel" aria-label={activeSectionMeta?.label}>
+        {section === "general" && (
+          <>
+            {active && <JobCard />}
+            <div className="settings-layout">
+              <div className="settings-primary">
+                {resource.data && <Preferences settings={resource.data} />}
+                <Libraries />
               </div>
+              <aside className="settings-secondary">
+                <StorageCards settings={resource.data} />
+              </aside>
             </div>
-            <JobCard />
-            {!job && (
-              <p className="settings-empty">
-                No indexing jobs yet. Add a library, load the local model, and
-                start a scan.
-              </p>
-            )}
-            {active && (
-              <p className="small-text muted">
-                Only one job runs at a time. Progress streams live from the local
-                server.
-              </p>
-            )}
-            <ErrorNotice error={engine.error} retry={engine.reload} />
-            {engine.data && (
-              <>
-                <EngineStatus engine={engine.data} />
-                <dl className="metadata provider-metadata">
+          </>
+        )}
+
+        {section === "indexing" && (
+          <div className="settings-layout">
+            <div className="settings-primary">
+              <section className="settings-section">
+                <div className="section-heading">
                   <div>
-                    <dt>Active provider</dt>
-                    <dd>{engine.data.provider ?? "Not loaded"}</dd>
+                    <h2 tabIndex={-1} id="local-engine-heading">Indexing &amp; local engine</h2>
+                    <p className="muted">Background scanning and local ONNX face matching.</p>
                   </div>
+                </div>
+                <JobCard />
+                {!job && (
+                  <p className="settings-empty">
+                    No indexing jobs yet. Add a library, load the local model, and
+                    start a scan.
+                  </p>
+                )}
+                {active && (
+                  <p className="small-text muted">
+                    Only one job runs at a time. Progress streams live from the local
+                    server.
+                  </p>
+                )}
+                <ErrorNotice error={engine.error} retry={engine.reload} />
+                {engine.data && (
+                  <>
+                    <EngineStatus engine={engine.data} />
+                    <dl className="metadata provider-metadata">
+                      <div>
+                        <dt>Active provider</dt>
+                        <dd>{engine.data.provider ?? "Not loaded"}</dd>
+                      </div>
+                      <div>
+                        <dt>Available providers</dt>
+                        <dd>
+                          {engine.data.available_providers.length
+                            ? engine.data.available_providers.join(", ")
+                            : "None reported"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Model</dt>
+                        <dd>{engine.data.model}</dd>
+                      </div>
+                    </dl>
+                    <p className="small-text muted">
+                      Provider selection is managed by the local engine. Models must
+                      be installed locally; loading never sends your photos to a
+                      service.
+                    </p>
+                  </>
+                )}
+                <div className="reconcile-row">
                   <div>
-                    <dt>Available providers</dt>
-                    <dd>
-                      {engine.data.available_providers.length
-                        ? engine.data.available_providers.join(", ")
-                        : "None reported"}
-                    </dd>
+                    <h3>Fix people</h3>
+                    <p>Open a person and use <strong>Check this person</strong> to split or merge faces with full undo history.</p>
                   </div>
-                  <div>
-                    <dt>Model</dt>
-                    <dd>{engine.data.model}</dd>
-                  </div>
-                </dl>
+                  <Link className="button small" to="/people"><Icon name="people" size={16} />People</Link>
+                </div>
+                <ReIdentify />
+              </section>
+            </div>
+            <aside className="settings-secondary">
+              <OcrIndexCard />
+            </aside>
+          </div>
+        )}
+
+        {section === "access" && <LanSecurityCard />}
+
+        {section === "exclusions" && <Exclusions />}
+
+        {section === "maintenance" && (
+          <div className="settings-layout">
+            <div className="settings-primary">
+              <section className="maintenance-card">
+                <h2 tabIndex={-1} id="maintenance-heading">Maintenance</h2>
                 <p className="small-text muted">
-                  Provider selection is managed by the local engine. Models must
-                  be installed locally; loading never sends your photos to a
-                  service.
+                  These actions affect the local index, never your original files.
+                  Finish any running scan first.
                 </p>
-              </>
-            )}
-            <div className="reconcile-row">
-              <div>
-                <h3>Reconcile identities</h3>
-                <p>Run global clustering with manual corrections protected.</p>
-              </div>
-              <Button
-                className="button small"
-                disabled={active}
-                onClick={() => setReconcile(true)}
-              >
-                <Icon name="merge" size={16} />
-                Reconcile
-              </Button>
+                {Object.entries(maintenance).filter(([key]) => key !== "reset").map(([key, item]) => (
+                  <Button
+                    key={key}
+                    className={`button ${key === "index" ? "danger-text" : ""}`}
+                    disabled={active}
+                    onClick={() => setOperation(key as keyof typeof maintenance)}
+                  >
+                    {item.title}
+                    <Icon name="arrow" size={14} />
+                  </Button>
+                ))}
+                <details className="advanced-maintenance">
+                  <summary>Advanced maintenance</summary>
+                  <p className="small-text muted">Reset removes saved libraries, identities and corrections from Face Hunger.</p>
+                  <Button className="button danger-text" disabled={active} onClick={() => setOperation("reset")}>
+                    Reset database <Icon name="arrow" size={14} />
+                  </Button>
+                </details>
+              </section>
             </div>
-          </section>
-          <ModelRuntime />
-          <VlmCard />
-          {resource.data && <Preferences settings={resource.data} />}
-          <Exclusions />
-        </div>
-        <aside className="settings-secondary">
-          <section className="privacy-card">
-            <Icon name="shield" size={30} />
-            <p className="eyebrow">LOCAL BY DESIGN</p>
-            <h2>Some things should stay yours.</h2>
-            <p>No account. No upload. No face data leaving your machine.</p>
-            <ul>
-              <li>Originals stay in place</li>
-              <li>Corrections are yours</li>
-            </ul>
-          </section>
-          {resource.data && (
-            <section className="storage-card">
-              <h3>Local storage</h3>
-              <dl className="metadata">
-                <div>
-                  <dt>Database</dt>
-                  <dd>{bytes(resource.data.storage_bytes?.database ?? NaN)}</dd>
-                </div>
-                <div>
-                  <dt>Embeddings</dt>
-                  <dd>{bytes(resource.data.storage_bytes?.embeddings ?? NaN)}</dd>
-                </div>
-                <div>
-                  <dt>Thumbnails</dt>
-                  <dd>{bytes(resource.data.storage_bytes?.thumbnails ?? NaN)}</dd>
-                </div>
-              </dl>
-              <p className="small-text muted">
-                Index storage only. Original media is not included.
-              </p>
-            </section>
-          )}
-          <section className="maintenance-card">
-            <p className="eyebrow">HANDLE WITH CARE</p>
-            <h3>Maintenance</h3>
-            <p className="small-text muted">
-              These actions affect the local index, never your original files.
-              Finish any running scan first.
-            </p>
-            {Object.entries(maintenance).map(([key, item]) => (
-              <Button
-                key={key}
-                className={`button ${key === "index" || key === "reset" ? "danger-text" : ""}`}
-                disabled={active}
-                onClick={() => setOperation(key as keyof typeof maintenance)}
-              >
-                {item.title}
-                <Icon name="arrow" size={14} />
-              </Button>
-            ))}
-          </section>
-        </aside>
-      </div>
+            <aside className="settings-secondary">
+              <StorageCards settings={resource.data} />
+            </aside>
+          </div>
+        )}
+      </section>
       {operation && (
         <ConfirmDialog
           open
@@ -567,104 +668,229 @@ export function Settings() {
               action: operation,
               confirm: maintenance[operation].confirm,
             });
-            if (operation === "reset") setTheme("system");
           }}
-          success="Maintenance completed."
+          success={operation === "reset" ? "Reset staged. Restart Face Hunger to open the empty library." : "Maintenance completed."}
         />
       )}
-      <ConfirmDialog
-        open={reconcile}
-        onClose={() => setReconcile(false)}
-        title="Reconcile face identities?"
-        description="Run bounded global clustering over the local face index. Your manual moves, rejections, and keep-separate corrections are protected. Track progress in the indexing panel."
-        label="Start reconciliation"
-        danger={false}
-        onConfirm={() => mutate("/index/reconcile")}
-        success="Reconciliation started."
-      />
-    </>
+    </ReviewPage>
   );
 }
 
-interface ModelStatus {
-  provider_order: string[];
-  idle_seconds: number;
-  models: { key: string; role: string; installed: boolean; license: string;
-    slots: { name: string; loaded: boolean; provider_label: string | null; failed_providers: string[]; error: string | null }[] }[];
-}
+type ReIdentifyStats = {
+  faces: number; kept_as_decided: number; anchors: number; threshold: number;
+  joined_track_of_confirmed?: number; matched_to_confirmed_people?: number;
+  new_people: number; faces_in_new_people: number; unassigned: number;
+  changed_faces: number; moved_to_another_person: number;
+  created_people?: number; audit_id?: number; dry_run: boolean;
+};
 
-/** Which ONNX models are installed and the execution provider each one runs on. */
-function ModelRuntime() {
-  const status = useResource<ModelStatus>("/models");
+/**
+ * Re-identify: place every face nobody decided on again, from the stored embeddings, at the current
+ * matching threshold. Opens with a preview (nothing changes) and applies on a second click; one
+ * undoable history entry.
+ */
+function ReIdentify() {
+  const [open, setOpen] = useState(false);
+  const [preview, setPreview] = useState<ReIdentifyStats | null>(null);
+  const check = useAction();
+  const apply = useAction();
+  const { pushUndo } = useApp();
+  const n = (value?: number) => (value ?? 0).toLocaleString();
+
+  const start = () => {
+    setPreview(null);
+    setOpen(true);
+    void check.run(async () => setPreview(await mutate<ReIdentifyStats>("/review/reidentify?dry_run=true", {})), undefined, false);
+  };
+  const confirm = async () => {
+    let audit = 0;
+    const ok = await apply.run(async () => {
+      const done = await mutate<ReIdentifyStats>("/review/reidentify?dry_run=false", {});
+      audit = done.audit_id ?? 0;
+    }, "Re-identified. Every face you decided on stayed as it was.");
+    if (ok) {
+      if (audit) pushUndo("Re-identify", undoAudit(audit), { silent: true });
+      setOpen(false);
+    }
+  };
+  const busy = check.busy || apply.busy;
+
   return (
-    <section className="settings-section" aria-labelledby="models-heading">
-      <div className="section-heading">
-        <div>
-          <p className="eyebrow">SEARCH & SIMILARITY MODELS</p>
-          <h2 id="models-heading">AI models on this device</h2>
-        </div>
+    <div className="reconcile-row">
+      <div>
+        <h3>Re-identify</h3>
+        <p>After every scan, new faces are placed into people automatically, all together and as suggestions (nothing
+          already in a person moves). Re-identify does it again for every face nobody decided on, at the current matching
+          threshold: faces you confirmed or rejected, names and rejections stay exactly as they are. Use it after you
+          confirmed some faces of a person, so the rest of their faces follow. Shows a preview first; can be undone from History.</p>
       </div>
-      <ErrorNotice error={status.error} retry={status.reload} />
-      {status.data && (
-        <>
-          <dl className="metadata provider-metadata">
-            <div><dt>Provider order</dt><dd>{status.data.provider_order.join(" → ") || "CPU"}</dd></div>
-            <div><dt>Unload when idle</dt><dd>{Math.round(status.data.idle_seconds / 60)} min</dd></div>
-            {status.data.models.map((model) => (
-              <div key={model.key}>
-                <dt>{model.key} <span className="muted small-text">({model.role}, {model.license})</span></dt>
-                <dd>
-                  {!model.installed ? "Not installed" : model.slots.map((slot) =>
-                    `${slot.name}: ${slot.loaded ? slot.provider_label ?? "loaded" : "idle"}${slot.failed_providers.length ? ` (fell back from ${slot.failed_providers.join(", ")})` : ""}`).join(" · ")}
-                </dd>
-              </div>
-            ))}
-          </dl>
-          {status.data.models.some((model) => !model.installed) && (
-            <p className="small-text muted">
-              Install once with <code>python scripts/fetch_models.py</code>. Nothing is downloaded automatically.
-            </p>
+      <Button className="button small" onClick={start} disabled={busy}><Icon name="people" size={16} />Re-identify…</Button>
+      <Dialog open={open} onClose={() => !apply.busy && setOpen(false)} title="Re-identify people" busy={apply.busy}>
+        <div className="dialog-body">
+          {!preview && check.busy && <GallerySkeleton label="Working out the new placement (about 20 seconds)" />}
+          <ErrorNotice error={check.error} />
+          {preview && (
+            <>
+              <p>At matching threshold <strong>{preview.threshold.toFixed(2)}</strong>, using the faces you confirmed for{" "}
+                <strong>{n(preview.anchors)}</strong> people:</p>
+              <dl className="metadata reid-stats">
+                <div><dt>Stay as you decided</dt><dd>{n(preview.kept_as_decided)}</dd></div>
+                <div><dt>Go to people you confirmed</dt><dd>{n((preview.joined_track_of_confirmed ?? 0) + (preview.matched_to_confirmed_people ?? 0))}</dd></div>
+                <div><dt>New people</dt><dd>{n(preview.new_people)} ({n(preview.faces_in_new_people)} faces)</dd></div>
+                <div><dt>Unknown</dt><dd>{n(preview.unassigned)}</dd></div>
+                <div><dt>Change person</dt><dd>{n(preview.moved_to_another_person)} of {n(preview.faces)}</dd></div>
+              </dl>
+              <p className="small-text muted">Placed faces become suggestions, not confirmations. Confirm a few faces of a
+                person to make them an anchor for the next run.</p>
+            </>
           )}
-        </>
-      )}
-    </section>
+          <ErrorNotice error={apply.error} />
+        </div>
+        <div className="dialog-footer">
+          <Button type="button" className="button" disabled={apply.busy} onClick={() => setOpen(false)}>Cancel</Button>
+          <Button className="button primary" disabled={!preview || busy || !preview.moved_to_another_person} onClick={() => void confirm()}>
+            {apply.busy ? "Re-identifying…" : preview && !preview.moved_to_another_person ? "Already up to date"
+              : `Re-identify (${n(preview?.moved_to_another_person)} faces change person)`}
+          </Button>
+        </div>
+      </Dialog>
+    </div>
   );
 }
 
-interface VlmStatus {
-  enabled: boolean; model: string; license: string; installed: boolean; loaded: boolean; disk_bytes: number;
-  ram_bytes: number; ram_cap_bytes: number; device: string | null; idle_seconds: number; install_hint: string;
+interface LanAuthStatus {
+  pin_enabled: boolean;
+  guest_enabled: boolean;
+  is_local_host: boolean;
+  authenticated: boolean;
+  role: "admin" | "guest" | null;
 }
 
-/** Optional local vision-language model: off by default, never loaded unless enabled here. */
-function VlmCard() {
-  const t = useT();
-  const status = useResource<VlmStatus>("/vlm");
+function LanSecurityCard() {
+  const status = useResource<LanAuthStatus>("/auth/status");
+  const action = useAction();
+  const [pinInput, setPinInput] = useState("");
+  const s = status.data;
+  const savePin = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!pinInput.trim()) return;
+    const ok = await action.run(
+      () => mutate("/settings/lan-security", { pin: pinInput.trim() }),
+      "Network passphrase enabled for LAN devices.",
+    );
+    if (ok) {
+      setPinInput("");
+      status.reload();
+    }
+  };
+  return (
+    <div className="settings-layout settings-two-col">
+      <section className="settings-section" aria-labelledby="lan-sec-heading">
+        <div className="section-heading">
+          <div>
+            <h2 id="lan-sec-heading" tabIndex={-1}>Network passphrase &amp; Guest mode</h2>
+            <p className="muted">Protect access from phones and other devices on your network while keeping this Mac unlocked automatically.</p>
+          </div>
+          {s && <Badge tone={s.pin_enabled ? "teal" : ""}>{s.pin_enabled ? "Passphrase set" : "LAN locked"}</Badge>}
+        </div>
+        <ErrorNotice error={status.error || action.error} retry={status.reload} />
+        {s && (
+          <>
+            <form onSubmit={savePin} className="inline-actions lan-pin-form">
+              <input
+                type="password"
+                maxLength={128}
+                autoComplete="new-password"
+                placeholder={s.pin_enabled ? "New network passphrase" : "At least 12 characters"}
+                aria-label="Network passphrase"
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                className="lan-pin-input"
+              />
+              <Button type="submit" className="button primary small" disabled={action.busy || pinInput.trim().length < 12}>
+                {s.pin_enabled ? "Update passphrase" : "Set passphrase"}
+              </Button>
+              {s.pin_enabled && (
+                <Button type="button" className="button small" disabled={action.busy} onClick={() => void action.run(async () => {
+                  await mutate("/settings/lan-security", { pin: "" });
+                  status.reload();
+                }, "Network passphrase removed.")}>
+                  Remove passphrase
+                </Button>
+              )}
+            </form>
+            <label className="check-label">
+              <input
+                type="checkbox"
+                checked={s.guest_enabled}
+                disabled={action.busy || !s.pin_enabled}
+                onChange={(e) => void action.run(async () => {
+                  await mutate("/settings/lan-security", { guest_enabled: e.target.checked });
+                  status.reload();
+                }, e.target.checked ? "Read-only Guest mode enabled." : "Guest mode disabled.")}
+              />
+              Allow Read-only Guest browsing on the sign-in screen (visitors can view &amp; search, never edit or delete)
+            </label>
+          </>
+        )}
+      </section>
+      <ViewerAccess enabled={!!s?.pin_enabled} />
+    </div>
+  );
+}
+
+interface OcrStats {
+  available: boolean;
+  running: boolean;
+  indexed: number;
+  with_text: number;
+  total_photos: number;
+  processed: number;
+  batch_total: number;
+}
+
+function OcrIndexCard() {
+  const status = useResource<OcrStats>("/ocr/status");
   const action = useAction();
   const s = status.data;
+  useEffect(() => {
+    if (!s?.running) return;
+    const timer = window.setTimeout(status.reload, 1500);
+    return () => window.clearTimeout(timer);
+  }, [s?.running, s?.processed, status.reload]);
+
   return (
-    <section className="settings-section" aria-labelledby="vlm-heading">
-      <div className="section-heading"><div><p className="eyebrow">{t("vlm.eyebrow")}</p><h2 id="vlm-heading">{t("vlm.title")}</h2><p>{t("vlm.help")}</p></div></div>
+    <section className="settings-section" aria-labelledby="ocr-heading">
+      <div className="section-heading">
+        <div>
+          <h2 id="ocr-heading">Text in photos</h2>
+          <p className="muted">Recognize printed and handwritten text inside photos (signs, IDs, covers, screenshots) so Search finds them instantly.</p>
+        </div>
+        {s && <Badge tone={s.running ? "amber" : s.indexed > 0 ? "teal" : ""}>
+          {s.running ? `Scanning ${s.processed}/${s.batch_total}` : `${s.indexed} / ${s.total_photos} indexed`}
+        </Badge>}
+      </div>
       <ErrorNotice error={status.error || action.error} retry={status.reload} />
       {s && (
         <>
-          <label className="check-label">
-            <input type="checkbox" checked={s.enabled} disabled={action.busy || (!s.installed && !s.enabled)}
-              onChange={(event) => void action.run(() => mutate("/settings", { vlm_enabled: event.target.checked }, "PATCH"))} />
-            {t("vlm.enable")}
-          </label>
           <dl className="metadata provider-metadata">
-            <div><dt>{t("vlm.model")}</dt><dd>{s.model} · {s.license}</dd></div>
-            <div><dt>{t("vlm.size")}</dt><dd>{s.installed ? bytes(s.disk_bytes) : t("vlm.notInstalled")}</dd></div>
-            <div><dt>{t("vlm.memory")}</dt><dd>{s.loaded ? `${bytes(s.ram_bytes)} / ${bytes(s.ram_cap_bytes)}` : t("vlm.notLoaded")}</dd></div>
-            <div><dt>{t("vlm.device")}</dt><dd>{s.device ?? "–"}</dd></div>
+            <div><dt>Photos scanned</dt><dd>{s.indexed.toLocaleString()} of {s.total_photos.toLocaleString()}</dd></div>
+            <div><dt>Photos with text</dt><dd>{s.with_text.toLocaleString()}</dd></div>
+            <div><dt>Engine</dt><dd>{s.available ? "macOS Vision (Accurate)" : "Unavailable"}</dd></div>
           </dl>
-          {!s.installed && <p className="small-text muted">{t("vlm.install")} <code>{s.install_hint}</code></p>}
-          {s.enabled && s.installed && (
+          {s.available && (
             <div className="inline-actions">
-              <Button className="button small" disabled={action.busy || s.loaded} onClick={() => void action.run(() => mutate("/vlm/load"))}>{t("vlm.load")}</Button>
-              <Button className="button small" disabled={action.busy || !s.loaded} onClick={() => void action.run(() => mutate("/vlm/unload"))}>{t("vlm.unload")}</Button>
-              <span className="small-text muted">{t("vlm.idle", { minutes: Math.round(s.idle_seconds / 60) })}</span>
+              {!s.running ? (
+                <Button type="button" className="button primary small" disabled={action.busy || s.indexed >= s.total_photos}
+                  onClick={() => void action.run(async () => { await mutate("/ocr/scan", {}); status.reload(); }, "Started background OCR scan.")}>
+                  {s.indexed >= s.total_photos && s.total_photos > 0 ? "All photos scanned" : "Scan photos for text"}
+                </Button>
+              ) : (
+                <Button type="button" className="button small" disabled={action.busy}
+                  onClick={() => void action.run(async () => { await mutate("/ocr/stop", {}); status.reload(); }, "Stopping OCR scan.")}>
+                  Pause OCR scan
+                </Button>
+              )}
             </div>
           )}
         </>

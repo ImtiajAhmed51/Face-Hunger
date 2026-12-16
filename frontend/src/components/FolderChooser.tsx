@@ -93,7 +93,7 @@ export function ConnectShareDialog({ open, onClose, onConnected, capabilities }:
         </div>
         <div className="dialog-footer">
           <Button type="button" className="button" onClick={onClose} disabled={busy}>{t("common.cancel")}</Button>
-          <Button className="button primary" disabled={busy || !server.trim() || !share.trim()}>{busy ? t("netshare.connecting") : t("netshare.connect")}</Button>
+          <Button type="submit" className="button primary" disabled={busy || !server.trim() || !share.trim()}>{busy ? t("netshare.connecting") : t("netshare.connect")}</Button>
         </div>
       </form>
     </Dialog>

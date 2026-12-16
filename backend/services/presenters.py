@@ -42,8 +42,8 @@ def _confidence_label(similarity: Optional[float], review_threshold: float) -> s
 
 # Prefer still photos for person tiles; only use video faces when no photo remains.
 _REP_ORDER = """
+    CASE WHEN f.manual = 1 THEN 0 ELSE 1 END,
     CASE m.kind WHEN 'photo' THEN 0 ELSE 1 END,
-    CASE f.review_state WHEN 'confirmed' THEN 0 ELSE 1 END,
     COALESCE(f.quality, 0) DESC,
     f.detection DESC,
     f.id
@@ -55,7 +55,7 @@ def _pick_representative_face(person_id: int, conn=None) -> Optional[int]:
     sql = f"""
         SELECT f.id FROM faces f
         JOIN media m ON m.id = f.media_id
-        WHERE f.person_id = ? AND f.deleted_at IS NULL
+        WHERE f.person_id = ? AND f.deleted_at IS NULL AND f.review_state != 'rejected'
           AND m.deleted_at IS NULL AND m.missing = 0
         ORDER BY {_REP_ORDER}
         LIMIT 1
@@ -76,10 +76,12 @@ def _person_row(row: dict, review_threshold: Optional[float] = None) -> dict:
           COUNT(*) AS face_count,
           COUNT(DISTINCT CASE WHEN m.kind='photo' THEN m.id END) AS photo_count,
           COUNT(DISTINCT CASE WHEN m.kind='video' THEN m.id END) AS video_count,
-          SUM(CASE WHEN f.review_state='unreviewed' THEN 1 ELSE 0 END) AS unreviewed_count
+          SUM(CASE WHEN f.review_state='unreviewed' AND NOT EXISTS (SELECT 1 FROM face_confidence fc
+                WHERE fc.face_id = f.id AND fc.person_id = f.person_id AND fc.confident = 1) THEN 1 ELSE 0 END) AS unreviewed_count
         FROM faces f
         JOIN media m ON m.id = f.media_id
-        WHERE f.person_id = ? AND f.deleted_at IS NULL AND m.deleted_at IS NULL AND m.missing = 0
+        WHERE f.person_id = ? AND f.deleted_at IS NULL AND f.review_state != 'rejected'
+          AND m.deleted_at IS NULL AND m.missing = 0
         """,
         (pid,),
     ) or {}
@@ -93,15 +95,12 @@ def _person_row(row: dict, review_threshold: Optional[float] = None) -> dict:
             """
             SELECT f.id, m.kind FROM faces f
             JOIN media m ON m.id = f.media_id
-            WHERE f.id = ? AND f.person_id = ? AND f.deleted_at IS NULL
+            WHERE f.id = ? AND f.person_id = ? AND f.deleted_at IS NULL AND f.review_state != 'rejected'
               AND m.deleted_at IS NULL AND m.missing = 0
             """,
             (rep, pid),
         )
         if not meta:
-            need_new = True
-        elif meta.get("kind") == "video" and photo_count > 0:
-            # Upgrade tile from video frame → best still photo
             need_new = True
 
     if need_new:
@@ -155,30 +154,6 @@ def _edit_fields(media_id: int) -> dict:
             "edited": bool(e["rotation"] or e["flip_h"] or e["flip_v"] or e["crop"])}
 
 
-_kept_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
-
-
-def _kept_originals(folder: str) -> tuple[str, ...]:
-    """Names of ``*.lfs_original`` files in a folder, listed once per folder every few seconds
-    instead of once per item (a page of 60 photos from one folder used to list it 60 times)."""
-    import os
-    import time
-
-    now = time.monotonic()
-    hit = _kept_cache.get(folder)
-    if hit and now - hit[0] < 5.0:
-        return hit[1]
-    try:
-        with os.scandir(folder) as entries:
-            names = tuple(e.name for e in entries if e.name.endswith(".lfs_original") and e.is_file())
-    except OSError:
-        names = ()
-    if len(_kept_cache) > 2000:
-        _kept_cache.clear()
-    _kept_cache[folder] = (now, names)
-    return names
-
-
 def _media_row(row: dict) -> dict:
     face_count = db.one(
         "SELECT COUNT(*) AS c FROM faces WHERE media_id=? AND deleted_at IS NULL",
@@ -225,22 +200,9 @@ def _media_row(row: dict) -> dict:
         out["original_name"] = op.name if present else None
         out["has_original"] = present
     else:
-        # Heuristic: sibling *.lfs_original from current stem
         out["original_path"] = None
         out["original_name"] = None
         out["has_original"] = False
-        try:
-            cur = Path(row["path"]) if row.get("path") else None
-            if cur is not None:
-                stem = cur.stem
-                for name in _kept_originals(str(cur.parent)):
-                    if name.startswith(stem + ".") or name.startswith(stem + ".lfs"):
-                        out["original_path"] = str(cur.parent / name)
-                        out["original_name"] = name
-                        out["has_original"] = True
-                        break
-        except OSError:
-            pass
 
     if row.get("kind") == "video" and row.get("path"):
         try:
@@ -255,8 +217,9 @@ def _media_row(row: dict) -> dict:
 def _face_row(row: dict, review_threshold: float, media_id: Optional[int] = None) -> dict:
     mid = media_id or row["media_id"]
     person_id = row.get("person_id")
-    person = ({"name": row["_person_name"]} if "_person_name" in row else
-              db.one("SELECT name FROM people WHERE id=?", (person_id,)) if person_id else None)
+    person = ({"name": row["_person_name"], "representative_face_id": row.get("_person_face_id")}
+              if "_person_name" in row else
+              db.one("SELECT name, representative_face_id FROM people WHERE id=?", (person_id,)) if person_id else None)
     excluded = False
     if "_excluded" in row:
         excluded = bool(row["_excluded"])
@@ -273,15 +236,21 @@ def _face_row(row: dict, review_threshold: float, media_id: Optional[int] = None
         "id": row["id"],
         "media_id": mid,
         "person_id": person_id,
+        "person_named": bool(person and person.get("name") and str(person["name"]).strip()),
+        "person_face_id": person.get("representative_face_id") if person else None,
         "display_name": _display_name(person["name"] if person else None, person_id),
         "bbox": bbox,
         "timestamp": row.get("timestamp"),
+        "track_id": row.get("track_id"),
         "detection": row["detection"],
         "similarity": sim,
         "confidence_label": _confidence_label(sim, review_threshold),
         "review_state": row.get("review_state") or "unreviewed",
         "deleted_at": row.get("deleted_at"),
         "excluded": excluded,
+        # Where and when the face is: present when the query joined the media (e.g. the review queue).
+        **({"media_kind": row["_media_kind"], "captured_at": row.get("_captured_at"), "media_duration": row.get("_media_duration")}
+           if "_media_kind" in row else {}),
     }
 
 

@@ -1,5 +1,5 @@
 import { Button } from "@/components/primitives/button";
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
 import { mutate } from "../api";
 import { useAction } from "../context";
 import { refreshData } from "../hooks";
@@ -9,6 +9,7 @@ import {
   type Aspect, type Crop, type Edit,
 } from "../editGeometry";
 import { Icon } from "./Icon";
+import { ErrorNotice } from "./ui";
 
 export interface EditDetail {
   edit: Edit; version: number; edited: boolean; sidecar: string | null;
@@ -20,8 +21,9 @@ export interface EditDetail {
  * outside the draft rectangle and lets the pointer draw or move it; otherwise it shows only
  * the cropped region. The original file and its preview are never changed.
  */
-export function EditCanvas({ src, alt, edit, cropping, draft, aspect, onDraft }: {
+export function EditCanvas({ src, alt, edit, cropping, draft, aspect, onDraft, overlay }: {
   src: string; alt: string; edit: Edit; cropping: boolean; draft: Crop | null; aspect: Aspect; onDraft: (crop: Crop) => void;
+  overlay?: ReactNode;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
@@ -73,7 +75,7 @@ export function EditCanvas({ src, alt, edit, cropping, draft, aspect, onDraft }:
   };
   const inside = (c: Crop | null, x: number, y: number) => !!c && x > c.x && x < c.x + c.w && y > c.y && y < c.y + c.h;
 
-  return (
+  const picture = (
     <canvas ref={canvas} className={`edit-canvas ${cropping ? "cropping" : ""}`} role="img" aria-label={alt}
       onPointerDown={(e) => {
         if (!cropping) return;
@@ -89,6 +91,14 @@ export function EditCanvas({ src, alt, edit, cropping, draft, aspect, onDraft }:
       }}
       onPointerUp={() => { drag.current = null; }} />
   );
+  if (overlay === undefined || cropping || !image) return picture;
+  const ratio = Math.max(1, Math.round(fw * (shown?.w ?? 1))) / Math.max(1, Math.round(fh * (shown?.h ?? 1)));
+  return (
+    <div className="pv-edited-surface" style={{ "--pv-ratio": ratio } as CSSProperties}>
+      {picture}
+      {overlay}
+    </div>
+  );
 }
 
 /** Rating, labels, flags, rotate/flip, crop with aspect presets, history and revert. */
@@ -99,7 +109,7 @@ export function EditPanel({ mediaId, detail, cropping, draft, aspect, frame, onC
   const t = useT();
   const action = useAction();
   const edit = detail.edit;
-  const save = (patch: Partial<Edit>) => void action.run(async () => { await mutate(`/media/${mediaId}/edits`, patch, "PATCH"); refreshData(); }, undefined, false);
+  const save = useCallback((patch: Partial<Edit>) => void action.run(async () => { await mutate(`/media/${mediaId}/edits`, patch, "PATCH"); refreshData(); }, undefined, false), [action, mediaId]);
   const revert = (historyId?: number) => void action.run(async () => {
     await mutate(`/media/${mediaId}/edits/revert`, historyId ? { history_id: historyId } : undefined);
     refreshData();
@@ -108,7 +118,8 @@ export function EditPanel({ mediaId, detail, cropping, draft, aspect, frame, onC
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.metaKey || e.ctrlKey || e.altKey || action.busy) return;
+      if (document.querySelector("dialog[open]:not(.pv-root)")) return;
       if (e.target instanceof HTMLElement && e.target.closest("input,textarea,select,[contenteditable=true]")) return;
       if (/^[0-5]$/.test(e.key)) { e.preventDefault(); save({ rating: Number(e.key) }); }
       else if (e.key === "]") { e.preventDefault(); save({ rotation: (edit.rotation + 90) % 360, crop: rotateCrop(edit.crop, true) }); }
@@ -118,49 +129,50 @@ export function EditPanel({ mediaId, detail, cropping, draft, aspect, frame, onC
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  });
+  }, [action.busy, edit.crop, edit.flag, edit.rotation, save]);
 
   return (
     <section className="metadata-section edit-panel" aria-labelledby={`edit-${mediaId}`}>
       <h3 id={`edit-${mediaId}`}>{t("edit.title")}</h3>
-      <div className="edit-row" role="radiogroup" aria-label={t("edit.rating")}>
+      <ErrorNotice error={action.error} />
+      <div className="edit-row" role="group" aria-label={t("edit.rating")}>
         {[1, 2, 3, 4, 5].map((n) => (
-          <Button key={n} role="radio" aria-checked={edit.rating === n} className={`star ${edit.rating >= n ? "on" : ""}`}
+          <Button key={n} disabled={action.busy} aria-pressed={edit.rating === n} className={`star ${edit.rating >= n ? "on" : ""}`}
             aria-label={t("edit.stars", { count: n })} onClick={() => save({ rating: edit.rating === n ? 0 : n })}>★</Button>
         ))}
       </div>
-      <div className="edit-row" role="radiogroup" aria-label={t("edit.label")}>
+      <div className="edit-row" role="group" aria-label={t("edit.label")}>
         {LABELS.map((name) => (
-          <Button key={name} role="radio" aria-checked={edit.label === name} className={`swatch swatch-${name.toLowerCase()}`}
+          <Button key={name} disabled={action.busy} aria-pressed={edit.label === name} className={`swatch swatch-${name.toLowerCase()}`}
             aria-label={t(`edit.label.${name}` as MessageKey)} title={t(`edit.label.${name}` as MessageKey)}
             onClick={() => save({ label: edit.label === name ? null : name })} />
         ))}
-        <Button className="button small" aria-pressed={edit.flag === "pick"} onClick={() => save({ flag: edit.flag === "pick" ? null : "pick" })}>{t("edit.pick")}</Button>
-        <Button className="button small" aria-pressed={edit.flag === "reject"} onClick={() => save({ flag: edit.flag === "reject" ? null : "reject" })}>{t("edit.reject")}</Button>
+        <Button className="button small" disabled={action.busy} aria-pressed={edit.flag === "pick"} onClick={() => save({ flag: edit.flag === "pick" ? null : "pick" })}>{t("edit.pick")}</Button>
+        <Button className="button small" disabled={action.busy} aria-pressed={edit.flag === "reject"} onClick={() => save({ flag: edit.flag === "reject" ? null : "reject" })}>{t("edit.reject")}</Button>
       </div>
       <div className="edit-row">
-        <Button className="button small" onClick={() => save({ rotation: (edit.rotation + 270) % 360, crop: rotateCrop(edit.crop, false) })}>{t("edit.rotateLeft")}</Button>
-        <Button className="button small" onClick={() => save({ rotation: (edit.rotation + 90) % 360, crop: rotateCrop(edit.crop, true) })}>{t("edit.rotateRight")}</Button>
-        <Button className="button small" aria-pressed={edit.flip_h} onClick={() => save({ flip_h: !edit.flip_h, crop: flipCrop(edit.crop, true) })}>{t("edit.flipH")}</Button>
-        <Button className="button small" aria-pressed={edit.flip_v} onClick={() => save({ flip_v: !edit.flip_v, crop: flipCrop(edit.crop, false) })}>{t("edit.flipV")}</Button>
+        <Button className="button small" disabled={action.busy} onClick={() => save({ rotation: (edit.rotation + 270) % 360, crop: rotateCrop(edit.crop, false) })}>{t("edit.rotateLeft")}</Button>
+        <Button className="button small" disabled={action.busy} onClick={() => save({ rotation: (edit.rotation + 90) % 360, crop: rotateCrop(edit.crop, true) })}>{t("edit.rotateRight")}</Button>
+        <Button className="button small" disabled={action.busy} aria-pressed={edit.flip_h} onClick={() => save({ flip_h: !edit.flip_h, crop: flipCrop(edit.crop, true) })}>{t("edit.flipH")}</Button>
+        <Button className="button small" disabled={action.busy} aria-pressed={edit.flip_v} onClick={() => save({ flip_v: !edit.flip_v, crop: flipCrop(edit.crop, false) })}>{t("edit.flipV")}</Button>
       </div>
       <div className="edit-row">
         {!cropping ? (
           <>
-            <Button className="button small" onClick={() => { onDraft(edit.crop ?? defaultCrop(aspect, fw, fh)); onCropping(true); }}>
+            <Button className="button small" disabled={action.busy} onClick={() => { onDraft(edit.crop ?? defaultCrop(aspect, fw, fh)); onCropping(true); }}>
               <Icon name="edit" size={16} />{t("edit.crop")}
             </Button>
-            {edit.crop && <Button className="button small" onClick={() => save({ crop: null })}>{t("edit.removeCrop")}</Button>}
+            {edit.crop && <Button className="button small" disabled={action.busy} onClick={() => save({ crop: null })}>{t("edit.removeCrop")}</Button>}
           </>
         ) : (
           <>
             <label className="field-inline">{t("edit.aspect")}
-              <select value={aspect} onChange={(e) => { const a = e.target.value as Aspect; onAspect(a); onDraft(defaultCrop(a, fw, fh)); }}>
+              <select value={aspect} disabled={action.busy} onChange={(e) => { const a = e.target.value as Aspect; onAspect(a); onDraft(defaultCrop(a, fw, fh)); }}>
                 {ASPECTS.map((a) => <option key={a} value={a}>{a === "free" ? t("edit.aspectFree") : a === "original" ? t("edit.aspectOriginal") : a}</option>)}
               </select>
             </label>
-            <Button className="button small primary" disabled={!isUsableCrop(draft)} onClick={() => { if (draft) save({ crop: draft }); onCropping(false); }}>{t("edit.applyCrop")}</Button>
-            <Button className="button small" onClick={() => onCropping(false)}>{t("edit.cancel")}</Button>
+            <Button className="button small primary" disabled={action.busy || !isUsableCrop(draft)} onClick={() => { if (draft) save({ crop: draft }); onCropping(false); }}>{t("edit.applyCrop")}</Button>
+            <Button className="button small" disabled={action.busy} onClick={() => onCropping(false)}>{t("edit.cancel")}</Button>
           </>
         )}
       </div>

@@ -1,0 +1,158 @@
+{
+  "dinov2-base": {
+    "files": {
+      "config.json": {
+        "bytes": 988,
+        "sha256": "83ece39685cdd6cb94a337c609b8d77d46145d43bba6ef73c2367fa04c8855d4"
+      },
+      "onnx/model.onnx": {
+        "bytes": 346608174,
+        "sha256": "f16115e628d65b7cc7b1e16c504e2af682169aabf3fff4edfe906118f522e204"
+      },
+      "onnx/model_fp16.onnx": {
+        "bytes": 175551811,
+        "sha256": "6409de19d46a799fca715e12abdd5ba680bd4c8a3594b9f83e6aa98fc09e6a96"
+      },
+      "onnx/model_quantized.onnx": {
+        "bytes": 90948899,
+        "sha256": "553e226967f5a58344a9f5abbe4355acd8316ea96edff09b1cd478b0831d7ebd"
+      },
+      "preprocessor_config.json": {
+        "bytes": 436,
+        "sha256": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828"
+      }
+    },
+    "repo": "onnx-community/dinov2-base-ONNX",
+    "revision": "9a1732c724ef0847dcedf00d3d5a93f61dea0370"
+  },
+  "dinov2-small": {
+    "files": {
+      "config.json": {
+        "bytes": 988,
+        "sha256": "afad49655867e7552c0e3d3259f99bbcca3febdbfb3de96315661713b2d23c22"
+      },
+      "onnx/model.onnx": {
+        "bytes": 88513997,
+        "sha256": "6266c3cd72db6953cecdcbfeab9422a9f783d96f1a4e296ba70ffbac43b54a18"
+      },
+      "onnx/model_fp16.onnx": {
+        "bytes": 45453331,
+        "sha256": "e6ab6a3e681f842a3d6ca57ecd302820a700c41a9be5e40f69ec8e019b8d8e94"
+      },
+      "preprocessor_config.json": {
+        "bytes": 436,
+        "sha256": "14e780d86fa1861f8751f868d7f45425b5feb55c38ca26f152ca5097ab30f828"
+      }
+    },
+    "repo": "onnx-community/dinov2-small-ONNX",
+    "revision": "08c606e3123472a388efa59181b677d428f69bbd"
+  },
+  "siglip2-base-patch16-224": {
+    "files": {
+      "config.json": {
+        "bytes": 435,
+        "sha256": "e43a9f7692d3819886a82cb2097048258d444f123c67d37ec825f9345b019cf2"
+      },
+      "onnx/text_model.onnx": {
+        "bytes": 1129469657,
+        "sha256": "baf12d941beabafafb14f7b4adb38dc15be18681b964a84410ec53d9d65e6293"
+      },
+      "onnx/text_model_fp16.onnx": {
+        "bytes": 564862230,
+        "sha256": "711da56ada0a4aa11c7dd3320df741081a3cae4f0ae1b5e5c6d5b294738d0eb0"
+      },
+      "onnx/text_model_quantized.onnx": {
+        "bytes": 283438275,
+        "sha256": "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400"
+      },
+      "onnx/vision_model.onnx": {
+        "bytes": 371807752,
+        "sha256": "c0573e3f4140c3a7c4e9cc5912bd6b26a033b46a6a8e8af26cbea262b163bcad"
+      },
+      "onnx/vision_model_fp16.onnx": {
+        "bytes": 186039516,
+        "sha256": "a1959f7bd3993a607e48839f6d01e25b876fe76afda301b028b78eef68aabd95"
+      },
+      "onnx/vision_model_quantized.onnx": {
+        "bytes": 94553333,
+        "sha256": "5f2b401c1a4fc095702a5d45348e17ad46c4f87064085365b43c6e8eaa5c0070"
+      },
+      "preprocessor_config.json": {
+        "bytes": 394,
+        "sha256": "9b36b57ebaf20f09bf4c22100ccc21877ea6bfe5aead0c00c59f8af8ccefacfc"
+      },
+      "tokenizer.json": {
+        "bytes": 34363039,
+        "sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322"
+      }
+    },
+    "repo": "onnx-community/siglip2-base-patch16-224-ONNX",
+    "revision": "dedd1e35000301332db9d8d769b3c0f9d5af72ad"
+  },
+  "smolvlm2-500m": {
+    "files": {
+      "chat_template.json": {
+        "bytes": 517,
+        "sha256": "9bc4f36b8d064f824368648472a4a09268c4bbf9bf930f04fae47f1f596dae92"
+      },
+      "config.json": {
+        "bytes": 3767,
+        "sha256": "ea6bc1237e96247f6258de3e202e2e62b93d6f386dc47e7b36b5588bf3a15e17"
+      },
+      "generation_config.json": {
+        "bytes": 136,
+        "sha256": "34835060c9f0f74d1acb456cc72ca32746d3843d9eb5f578f9cbffac1d2eb840"
+      },
+      "onnx/decoder_model_merged.onnx": {
+        "bytes": 1450426001,
+        "sha256": "2c8743f020606f401ffa0c0ec7a7055da6ad7518b981ecdb060b62da3a60ec45"
+      },
+      "onnx/decoder_model_merged_fp16.onnx": {
+        "bytes": 725489385,
+        "sha256": "ace259f4ff3a070cfcefc41c6b4ddaf52a5c1b988348004da13043ff4a6de5ae"
+      },
+      "onnx/decoder_model_merged_q4.onnx": {
+        "bytes": 229119396,
+        "sha256": "69561703c23810bf58cd4fe81b2427df95339a5b55743f62d1e767bd4a83a1e2"
+      },
+      "onnx/embed_tokens.onnx": {
+        "bytes": 189235499,
+        "sha256": "4696831e7181d72fd7736b0c119cd53141a46c940ca24c03ce05ba623b402dd4"
+      },
+      "onnx/embed_tokens_fp16.onnx": {
+        "bytes": 94617986,
+        "sha256": "bc9e790f2e90ebf3b1efe84ec82530d6c12e27b0a103703fe865a5faf24f2336"
+      },
+      "onnx/embed_tokens_quantized.onnx": {
+        "bytes": 47309344,
+        "sha256": "0e6d275190cd1cdf3339225b98b42116871ddc4e0c3210801f02bf2a1d2e164a"
+      },
+      "onnx/vision_encoder.onnx": {
+        "bytes": 393190822,
+        "sha256": "d4797cdad0ba1958e7dfcc5e074d0b02ae3c4df80cce17ecab282dde37e0ddc1"
+      },
+      "onnx/vision_encoder_fp16.onnx": {
+        "bytes": 196731834,
+        "sha256": "9faa8f3b4a922514a2e7773f20e99fdf7dc7b4eeeeaca1fb82cf18f7945ca23a"
+      },
+      "onnx/vision_encoder_quantized.onnx": {
+        "bytes": 98966521,
+        "sha256": "8e8e2950e6837a71a3d972a14eb287d8875c4c2d5e8cfd6001bf185115295cdd"
+      },
+      "preprocessor_config.json": {
+        "bytes": 599,
+        "sha256": "149e315d9410368e5491455bb06e0f763426e9e56cca731c13b24404a29b6374"
+      },
+      "processor_config.json": {
+        "bytes": 67,
+        "sha256": "f3ad45028447b3562b4752be0d5916d6806c1ef589091a469608dcf0faa1737c"
+      },
+      "tokenizer.json": {
+        "bytes": 3548256,
+        "sha256": "5ece781dc8d2b2f3e2f289ca0ae50b17cfc27dd27bfe7971bb8241e0b964331a"
+      }
+    },
+    "repo": "HuggingFaceTB/SmolVLM2-500M-Video-Instruct",
+    "revision": "4cde9d208e19519c36917aa170fffc7e381aa0ad"
+  }
+}

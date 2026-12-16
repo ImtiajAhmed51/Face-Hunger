@@ -1,13 +1,15 @@
 import { Button } from "@/components/primitives/button";
 import { useEffect, useMemo, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { bytes, mutate, number } from "../api";
 import { undoAudit } from "../audit";
 import { useAction, useApp } from "../context";
 import { refreshData, useResource } from "../hooks";
 import { useT, type MessageKey } from "../i18n";
-import { Icon } from "../components/Icon";
-import { MediaViewer } from "../components/MediaViewer";
-import { Empty, ErrorNotice, Loading, PageHeader, Thumbnail } from "../components/ui";
+import { Icon, type IconName } from "../components/Icon";
+import { ReviewPage } from "../components/review/ReviewPage";
+import { useViewer } from "../contexts/ViewerContext";
+import { Empty, ErrorNotice, GallerySkeleton, Thumbnail } from "../components/ui";
 
 interface Category { category: string; count: number; bytes: number; preview_ids: number[] }
 interface Dashboard {
@@ -16,14 +18,40 @@ interface Dashboard {
 }
 interface Candidate { id: number; name: string; kind: string; size: number; reason: string }
 
+function categoryIcon(category: string): IconName {
+  if (category === "large") return "drive";
+  if (category === "duplicates") return "layers";
+  if (category === "old_video") return "video";
+  if (category === "screenshots") return "monitor";
+  if (category === "blurry") return "eye";
+  if (category === "dark") return "moon";
+  return "folder";
+}
+
 export function Storage() {
   const t = useT();
   const dash = useResource<Dashboard>("/storage");
-  const [category, setCategory] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+  const categories = dash.data?.categories ?? [];
+  const requested = params.get("cat");
+  const validRequested = categories.find((c) => c.category === requested && c.count > 0)?.category ?? null;
+  const fallbackCategory = categories.find((c) => c.count > 0)?.category ?? null;
+  const category = validRequested ?? fallbackCategory;
+
+  const setCategory = (nextCat: string) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("cat", nextCat);
+        return next;
+      },
+      { replace: true },
+    );
+
   const list = useResource<{ items: Candidate[] }>(category ? `/storage/${category}` : null);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [free, setFree] = useState(true);
-  const [viewer, setViewer] = useState<number | null>(null);
+  const viewer = useViewer();
   const action = useAction();
   const { pushUndo } = useApp();
   const items = useMemo(() => list.data?.items ?? [], [list.data]);
@@ -32,70 +60,194 @@ export function Storage() {
   const chosen = items.filter((i) => selected.has(i.id));
   const saving = chosen.reduce((n, i) => n + i.size, 0);
 
+  const totalBytes = Math.max(1, dash.data?.library.bytes ?? 1);
+  const videoBytes = Math.min(dash.data?.library.video_bytes ?? 0, dash.data?.library.bytes ?? 0);
+  const photoBytes = Math.max(0, (dash.data?.library.bytes ?? 0) - videoBytes);
+  const photoPct = dash.data?.library.bytes ? (photoBytes / totalBytes) * 100 : 0;
+  const videoPct = dash.data?.library.bytes ? (videoBytes / totalBytes) * 100 : 0;
+
   return (
-    <>
-      <PageHeader eyebrow={t("storage.eyebrow")} title={t("storage.title")} description={t("storage.description")} />
-      <ErrorNotice error={dash.error || list.error} retry={dash.reload} />
-      {dash.loading ? <Loading label={t("common.loading")} /> : dash.data && (
+    <ReviewPage
+      className="review-hub-page storage-hub-page"
+      title={t("storage.title")}
+      subtitle={t("storage.description")}
+      stats={
+        dash.data && (
+          <div className="photos-hero-stats" aria-label={t("storage.breakdown")}>
+            <span className="photos-stat-pill">
+              <strong>{bytes(dash.data.library.bytes)}</strong>{" "}
+              {t("storage.heroItems", { count: number(dash.data.library.items) })}
+            </span>
+            <span className="photos-stat-pill">
+              <strong>{bytes(dash.data.library.video_bytes)}</strong> {t("storage.heroVideos")}
+            </span>
+            <span className="photos-stat-pill">
+              <strong>{bytes(dash.data.clutter.bytes)}</strong> {t("storage.heroClutter")}
+            </span>
+            {dash.data.bin.files > 0 && (
+              <span className="photos-stat-pill">
+                <strong>{bytes(dash.data.bin.bytes)}</strong> {t("storage.heroBin")}
+              </span>
+            )}
+          </div>
+        )
+      }
+      action={
         <>
-          <p className="storage-total" role="status">
-            {t("storage.total", { size: bytes(dash.data.library.bytes), items: number(dash.data.library.items) })}
-            {" · "}{t("storage.clutter", { size: bytes(dash.data.clutter.bytes), count: number(dash.data.clutter.count) })}
-          </p>
-          <div className="storage-tiles">
-            {dash.data.categories.map((c) => (
-              <Button key={c.category} className={`storage-tile ${category === c.category ? "active" : ""}`} aria-pressed={category === c.category}
-                onClick={() => setCategory(c.category)} disabled={!c.count}>
-                <strong>{t(`storage.cat.${c.category}` as MessageKey)}</strong>
-                <span>{bytes(c.bytes)}</span>
-                <span className="muted small-text">{c.count === 1 ? t("storage.oneItem") : t("library.items", { count: number(c.count) })}</span>
-              </Button>
-            ))}
+          <Link className="button photos-organize" to="/health">
+            <Icon name="shield" size={16} />
+            {t("storage.navHealth")}
+          </Link>
+          <Link className="button photos-organize" to="/cleanup">
+            <Icon name="cleanup" size={16} />
+            {t("storage.navCleanup")}
+          </Link>
+          <Link className="button photos-organize" to="/settings">
+            <Icon name="settings" size={16} />
+            {t("storage.navSettings")}
+          </Link>
+        </>
+      }
+    >
+      <ErrorNotice error={dash.error || list.error || action.error} retry={() => { dash.reload(); if (category) list.reload(); }} />
+      {dash.loading && !dash.data ? <GallerySkeleton label={t("common.loading")} /> : dash.data && (
+        <>
+          <section className="storage-meter-card" aria-label={t("storage.breakdown")}>
+            <div className="storage-meter-head">
+              <strong className="storage-total">
+                {t("storage.total", { size: bytes(dash.data.library.bytes), items: number(dash.data.library.items) })}
+              </strong>
+              <span className="storage-clutter-meta">
+                {t("storage.clutter", { size: bytes(dash.data.clutter.bytes), count: number(dash.data.clutter.count) })}
+              </span>
+            </div>
+            <div className="storage-segment-track" role="presentation">
+              {photoPct > 0 && <span className="storage-seg-photos" style={{ width: `${photoPct}%` }} />}
+              {videoPct > 0 && <span className="storage-seg-videos" style={{ width: `${videoPct}%` }} />}
+            </div>
+            <div className="storage-legend">
+              <span className="storage-legend-item">
+                <span className="storage-legend-dot is-photos" aria-hidden="true" />
+                {t("storage.heroPhotos")} · <strong>{bytes(photoBytes)}</strong>
+              </span>
+              <span className="storage-legend-item">
+                <span className="storage-legend-dot is-videos" aria-hidden="true" />
+                {t("storage.heroVideos")} · <strong>{bytes(videoBytes)}</strong>
+              </span>
+              <span className="storage-legend-item">
+                <span className="storage-legend-dot is-clutter" aria-hidden="true" />
+                {t("storage.heroClutter")} · <strong>{bytes(dash.data.clutter.bytes)}</strong>
+              </span>
+              {dash.data.bin.files > 0 && (
+                <span className="storage-legend-item">
+                  <span className="storage-legend-dot is-bin" aria-hidden="true" />
+                  {t("storage.heroBin")} · <strong>{bytes(dash.data.bin.bytes)}</strong>
+                </span>
+              )}
+            </div>
+          </section>
+
+          <div className="storage-tiles" role="region" aria-label={t("storage.categoriesLabel")}>
+            {dash.data.categories.map((c) => {
+              const isActive = category === c.category;
+              return (
+                <Button
+                  key={c.category}
+                  className={`storage-tile${isActive ? " active" : ""}`}
+                  aria-pressed={isActive}
+                  onClick={() => setCategory(c.category)}
+                  disabled={!c.count}
+                >
+                  <div className="storage-tile-head">
+                    <span className="storage-tile-icon" aria-hidden="true">
+                      <Icon name={categoryIcon(c.category)} size={16} />
+                    </span>
+                    <strong>{t(`storage.cat.${c.category}` as MessageKey)}</strong>
+                  </div>
+                  <div className="storage-tile-metrics">
+                    <span className="storage-tile-size">{bytes(c.bytes)}</span>
+                    <span className="storage-tile-count">
+                      {c.count === 1 ? t("storage.oneItem") : t("library.items", { count: number(c.count) })}
+                    </span>
+                  </div>
+                  {c.preview_ids.length > 0 && (
+                    <div className="storage-tile-previews" aria-hidden="true">
+                      {c.preview_ids.slice(0, 4).map((id) => (
+                        <span key={id} className="storage-tile-preview-thumb">
+                          <Thumbnail src={`/api/media/${id}/thumbnail`} alt="" />
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </Button>
+              );
+            })}
           </div>
         </>
       )}
-      {category && (list.loading ? <Loading label={t("common.loading")} /> : !items.length ? (
+      {category && (list.loading && !list.data ? <GallerySkeleton label={t("common.loading")} /> : !list.error && !items.length ? (
         <Empty icon="cleanup" title={t("storage.none")} description={t("storage.noneDescription")} />
-      ) : (
-        <section className="collection" aria-label={t(`storage.cat.${category}` as MessageKey)}>
-          <div className="selection-toolbar" role="region" aria-label={t("common.selectionActions")}>
-            <strong>{t("storage.saving", { count: number(chosen.length), size: bytes(saving) })}</strong>
+      ) : items.length > 0 && (
+        <section className="collection storage-review-stage" aria-label={t(`storage.cat.${category}` as MessageKey)}>
+          <div className="collection-bar storage-action-bar" role="region" aria-label={t("common.selectionActions")}>
+            <div className="storage-saving-group">
+              <span className="storage-active-cat-pill">{t(`storage.cat.${category}` as MessageKey)}</span>
+              <strong>{t("storage.saving", { count: number(chosen.length), size: bytes(saving) })}</strong>
+            </div>
             <div className="inline-actions">
-              <label className="check-label"><input type="checkbox" checked={free} onChange={(e) => setFree(e.target.checked)} />{t("storage.freeNow")}</label>
+              <label className={`check-label bento-toggle-pill${free ? " is-on" : ""}`}>
+                <input type="checkbox" checked={free} onChange={(e) => setFree(e.target.checked)} />
+                {t("storage.freeNow")}
+              </label>
               <Button className="button small" onClick={() => setSelected(new Set(selected.size ? [] : items.map((i) => i.id)))}>
                 {selected.size ? t("common.clearSelection") : t("storage.selectAll")}
               </Button>
-              <Button className="button small danger-text" disabled={!chosen.length || action.busy} onClick={() => void action.run(async () => {
+              <Button className="button small danger" disabled={!chosen.length || action.busy} onClick={() => void action.run(async () => {
                 const r = await mutate<{ audit_id: number; removed: number }>("/storage/cleanup", { media_ids: chosen.map((i) => i.id), free_space: free });
                 pushUndo(t("storage.cleaned", { count: number(r.removed) }), undoAudit(r.audit_id));
                 refreshData();
               }, undefined, false)}>
-                <Icon name="trash" size={16} />{t("storage.cleanup")}
+                <Icon name="trash" size={15} />{t("storage.cleanup")}
               </Button>
             </div>
           </div>
           <ul className="storage-grid">
-            {items.map((item) => (
-              <li key={item.id} className={selected.has(item.id) ? "selected" : ""}>
-                <Button className="storage-thumb" onClick={() => setViewer(item.id)} aria-label={t("storage.open", { name: item.name })}>
-                  <Thumbnail src={`/api/media/${item.id}/thumbnail`} alt="" icon={item.kind === "video" ? "video" : "photo"} />
-                </Button>
-                <label className="check-label">
-                  <input type="checkbox" checked={selected.has(item.id)} onChange={(e) => setSelected((prev) => {
-                    const next = new Set(prev);
-                    if (e.target.checked) next.add(item.id); else next.delete(item.id);
-                    return next;
-                  })} />
-                  <span className="storage-name">{item.name}</span>
-                </label>
-                <span className="muted small-text">{bytes(item.size)}</span>
-              </li>
-            ))}
+            {items.map((item) => {
+              const isSelected = selected.has(item.id);
+              return (
+                <li key={item.id} className={`storage-card-item${isSelected ? " selected" : ""}`}>
+                  <div className="storage-media-wrap">
+                    <Button className="storage-thumb" onClick={() => viewer.openIds(items.map((i) => i.id), item.id)} aria-label={t("storage.open", { name: item.name })}>
+                      <Thumbnail src={`/api/media/${item.id}/thumbnail`} alt="" icon={item.kind === "video" ? "video" : "photo"} />
+                    </Button>
+                    <label className="storage-select-check">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        aria-label={t("storage.selectItem", { name: item.name })}
+                        onChange={(e) => setSelected((prev) => {
+                          const next = new Set(prev);
+                          if (e.target.checked) next.add(item.id); else next.delete(item.id);
+                          return next;
+                        })}
+                      />
+                    </label>
+                    <span className="storage-size-badge" aria-hidden="true">
+                      {item.kind === "video" && <Icon name="play" size={11} />}
+                      {bytes(item.size)}
+                    </span>
+                  </div>
+                  <div className="storage-item-meta">
+                    <span className="storage-name" title={item.name}>{item.name}</span>
+                    {item.reason && <span className="storage-reason">{item.reason}</span>}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </section>
       ))}
-      {viewer !== null && <MediaViewer id={viewer} ids={items.map((i) => i.id)} onClose={() => setViewer(null)} />}
-    </>
+    </ReviewPage>
   );
 }
 

@@ -6,10 +6,10 @@ repeated video frames from leaking into both training and validation.
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timezone
 import json
 import math
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -120,7 +120,7 @@ def train(db):
                     report['activated'] = (measured['precision'] >= .95 and measured['recall'] >= .5
                                            and measured['true_matches'] >= 10
                                            and measured['precision'] >= baseline['precision'])
-                    report['reason'] = ('Passed media-grouped holdout; active as a conservative match filter.'
+                    report['reason'] = ('Passed media-grouped holdout for the optional scan-time match filter.'
                                         if report['activated'] else 'Validation insufficient; cosine matching remains in use.')
                     model = dict(version=1, coefficients=fit.coef_[0].tolist(), intercept=float(fit.intercept_[0]),
                                  feedback=stamp, contract=model_contract)
@@ -143,12 +143,21 @@ def status(db):
         rows = samples(conn)
         model = load(conn, db.path)
         row = conn.execute('SELECT value FROM settings WHERE key=?', (REPORT_KEY,)).fetchone()
+        mode = conn.execute("SELECT value FROM settings WHERE key='assign_during_scan'").fetchone()
     positive = sum(r['correct'] == 1 for r in rows)
     previous = json.loads(row[0]) if row else None
-    note = ("Learned matching is active." if model is not None else
-            "Reviews or the model changed; train again before learned matching is used."
-            if previous and previous.get('activated') else
-            previous.get('reason') if previous else "No trained model yet; cosine matching remains in use.")
-    return dict(active=model is not None, samples=len(rows), positive_samples=positive,
+    scan_assignment = bool(mode and json.loads(mode[0]))
+    active = model is not None and scan_assignment
+    if active:
+        note = "The learned filter is used during scan-time assignment."
+    elif model is not None:
+        note = "The classifier is ready. The default grouping planner uses cosine matching."
+    elif previous and previous.get('activated'):
+        note = "Reviews or the model changed. Train again to refresh the classifier."
+    else:
+        note = previous.get('reason') if previous else "No trained classifier is available."
+    return dict(active=active, classifier_ready=model is not None,
+                grouping_mode="scan_assignment" if scan_assignment else "planner",
+                samples=len(rows), positive_samples=positive,
                 negative_samples=len(rows)-positive, minimum_samples=MIN_SAMPLES,
                 state_note=note, last_training=previous)

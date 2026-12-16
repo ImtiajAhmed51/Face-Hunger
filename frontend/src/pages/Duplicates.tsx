@@ -1,3 +1,6 @@
+import { ReviewPage } from "../components/review/ReviewPage";
+import { MediaFilterRail } from "../components/MediaFilterRail";
+import { TileCheck } from "../components/media/TileCheck";
 import { Button } from "@/components/primitives/button";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n";
@@ -7,15 +10,14 @@ import { useResource } from "../hooks";
 import { useListMotion } from "../listMotion";
 import type { Media } from "../types";
 import { Icon } from "../components/Icon";
-import { MediaViewer } from "../components/MediaViewer";
+import { useViewer } from "../contexts/ViewerContext";
 import {
   Badge,
   ConfirmDialog,
   Dialog,
   Empty,
   ErrorNotice,
-  Loading,
-  PageHeader,
+  GallerySkeleton,
   Pagination,
   Thumbnail,
 } from "../components/ui";
@@ -63,13 +65,6 @@ function formatSize(n: number) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function shortPath(path?: string) {
-  if (!path) return "";
-  const parts = path.replace(/\\/g, "/").split("/");
-  if (parts.length <= 3) return path;
-  return `…/${parts.slice(-2).join("/")}`;
 }
 
 function groupKey(g: DupGroup): string {
@@ -144,7 +139,7 @@ const GroupCard = memo(
     onToggle: (id: number) => void;
     onSelectAll: (ids: number[]) => void;
     onOpen: (item: DupItem) => void;
-    onKeep: (keepId: number, deleteIds: number[]) => void;
+    onKeep: (keepName: string, deleteIds: number[]) => void;
     onDelete: (ids: number[]) => void;
     onReveal: (id: number) => void;
     onMove: (ids: number[]) => void;
@@ -177,7 +172,7 @@ const GroupCard = memo(
             <Button
               type="button"
               className="button small ghost"
-              onClick={() => onSelectAll(allSelected ? [] : ids)}
+              onClick={() => onSelectAll(ids)}
             >
               {allSelected ? "Deselect" : "Select all"}
             </Button>
@@ -213,13 +208,14 @@ const GroupCard = memo(
         <div className="dino-items">
           {group.items.map((item) => {
             const isSelected = selected.has(item.id);
+            const isBest = group.type === "exact" && !!group.suggestion?.keep.includes(item.id);
             return (
               <div
                 key={item.id}
                 data-motion-id={`i:${item.id}`}
-                className={`dino-item ${isSelected ? "selected" : ""}`}
+                className={`dino-item ${isSelected ? "selected" : ""}${isBest ? " is-best" : ""}`}
               >
-                <div className="dino-thumb-wrap">
+                <div className={`dino-thumb-wrap timeline-tile selecting${isSelected ? " selected" : ""}`}>
                   <Button
                     type="button"
                     className="dino-thumb"
@@ -242,75 +238,44 @@ const GroupCard = memo(
                       </span>
                     )}
                   </Button>
-                  <label className="dino-check">
-                    <input
-                      type="checkbox"
-                      checked={isSelected}
-                      onChange={() => onToggle(item.id)}
-                      aria-label={`Select ${item.name}`}
-                    />
-                  </label>
+                  {isBest && (
+                    <span className="dino-best" title={`Recommended to keep: ${group.suggestion?.reason ?? "best copy"}.`}>
+                      <Icon name="star" size={12} />Best quality
+                    </span>
+                  )}
+                  <TileCheck checked={isSelected} label={`${isSelected ? "Deselect" : "Select"} ${item.name}`}
+                    onClick={() => onToggle(item.id)} />
                 </div>
 
                 <div className="dino-meta">
-                  <p className="dino-name" title={item.name}>
+                  <p className="dino-name" title={item.path || item.name}>
                     {item.name}
                   </p>
                   <p className="dino-specs">
-                    <span className="dino-kind">{item.kind}</span>
                     <span>{formatSize(item.size)}</span>
-                    {item.width && item.height ? (
-                      <span>
-                        {item.width}×{item.height}
-                      </span>
-                    ) : null}
+                    {item.width && item.height ? <span>{item.width}×{item.height}</span> : null}
                   </p>
-                  {item.path && (
-                    <p className="dino-path" title={item.path}>
-                      {shortPath(item.path)}
-                    </p>
-                  )}
                   <div className="dino-actions">
                     <Button
                       type="button"
-                      className="button tiny ghost"
-                      onClick={() => onOpen(item)}
-                    >
-                      Preview
-                    </Button>
-                    <Button
-                      type="button"
-                      className="button tiny primary"
-                      onClick={() =>
-                        onKeep(
-                          item.id,
-                          ids.filter((id) => id !== item.id),
-                        )
-                      }
+                      className="button tiny primary dino-keep"
+                      onClick={() => onKeep(item.name, ids.filter((id) => id !== item.id))}
                       title="Keep this, soft-delete the others"
+                      aria-label={`Keep ${item.name}, soft-delete the others`}
                     >
-                      Keep
+                      <Icon name="check" size={14} /><span className="dino-keep-label">Keep</span>
                     </Button>
-                    <Button
-                      type="button"
-                      className="button tiny ghost"
-                      onClick={() => onReveal(item.id)}
-                    >
-                      Reveal
+                    <Button type="button" className="icon-button dino-icon" onClick={() => onReveal(item.id)}
+                      title="Show in Finder" aria-label={`Show ${item.name} in Finder`}>
+                      <Icon name="folder" size={16} />
                     </Button>
-                    <Button
-                      type="button"
-                      className="button tiny ghost"
-                      onClick={() => onMove([item.id])}
-                    >
-                      Move
+                    <Button type="button" className="icon-button dino-icon" onClick={() => onMove([item.id])}
+                      title="Move to a folder" aria-label={`Move ${item.name}`}>
+                      <Icon name="arrow" size={16} />
                     </Button>
-                    <Button
-                      type="button"
-                      className="button tiny danger"
-                      onClick={() => onDelete([item.id])}
-                    >
-                      Delete
+                    <Button type="button" className="icon-button dino-icon dino-icon-danger" onClick={() => onDelete([item.id])}
+                      title="Soft-delete" aria-label={`Soft-delete ${item.name}`}>
+                      <Icon name="trash" size={16} />
                     </Button>
                   </div>
                 </div>
@@ -346,8 +311,8 @@ export function Duplicates() {
   const t = useT();
   const [mediaKind, setMediaKind] = useState<"all" | "photo" | "video">("all");
   const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [viewer, setViewer] = useState<DupItem | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<number[] | null>(null);
+  const viewer = useViewer();
+  const [confirmDelete, setConfirmDelete] = useState<{ ids: number[]; keepName?: string } | null>(null);
   const [moveIds, setMoveIds] = useState<number[] | null>(null);
   const [moveDest, setMoveDest] = useState("");
   const [backfilling, setBackfilling] = useState(false);
@@ -370,7 +335,8 @@ export function Duplicates() {
   const [quietUpdating, setQuietUpdating] = useState(false);
   const groupsRootRef = useRef<HTMLDivElement | null>(null);
   const activeQs = useRef<string>("");
-  const { run } = useAction();
+  const action = useAction();
+  const { run } = action;
   const { notify } = useApp();
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
@@ -434,6 +400,23 @@ export function Duplicates() {
     const start = (page - 1) * GROUPS_PER_PAGE;
     return displayGroups.slice(start, start + GROUPS_PER_PAGE);
   }, [displayGroups, page]);
+
+  // Exact copies: mark every copy except the best-quality one (the backend's keep suggestion: best-shot
+  // score, then pixels, then size, then the earliest copy). Each group is marked once; whatever you unmark
+  // stays unmarked when the list refreshes. Nothing is deleted until you choose to.
+  const autoMarked = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const add: number[] = [];
+    for (const g of displayGroups) {
+      if (g.type !== "exact" || !g.suggestion) continue;
+      const k = groupKey(g);
+      if (autoMarked.current.has(k)) continue;
+      autoMarked.current.add(k);
+      const present = new Set(g.items.map((i) => i.id));
+      add.push(...g.suggestion.remove.filter((id) => present.has(id)));
+    }
+    if (add.length) setSelected((prev) => { const next = new Set(prev); add.forEach((id) => next.add(id)); return next; });
+  }, [displayGroups]);
 
   // Latest groups for callbacks that must stay referentially stable (keeps GroupCards memoized).
   const groupsRef = useRef<DupGroup[]>(groups);
@@ -606,12 +589,12 @@ export function Duplicates() {
 
   // Stable identities keep every memoized GroupCard from re-rendering on unrelated state changes.
   const requestDelete = useCallback(
-    (ids: number[]) => setConfirmDelete(ids),
+    (ids: number[]) => setConfirmDelete({ ids }),
     [],
   );
 
-  const doKeep = useCallback((_keepId: number, deleteIds: number[]) => {
-    if (deleteIds.length) setConfirmDelete(deleteIds);
+  const doKeep = useCallback((keepName: string, deleteIds: number[]) => {
+    if (deleteIds.length) setConfirmDelete({ ids: deleteIds, keepName });
   }, []);
 
   const doReveal = useCallback(
@@ -651,6 +634,8 @@ export function Duplicates() {
           filled: number;
           remaining: number;
           failed: number;
+          unreachable?: number;
+          errors?: string[];
           dino?: { available: boolean; error: string | null };
         }>("/duplicates/backfill", { limit: 20 });
         totalFilled += res.filled;
@@ -677,7 +662,15 @@ export function Duplicates() {
               ? ` (DINOv2: ${res.dino.error || "unavailable"})`
               : ""),
         );
-        if (res.remaining === 0 || res.filled === 0) break;
+        if (res.remaining > 0 && res.filled === 0) {
+          // Nothing more could be embedded: say why instead of stopping silently.
+          const reason = res.errors?.[0]
+            || (res.dino && !res.dino.available ? `DINOv2: ${res.dino.error || "unavailable"}` : null)
+            || `${number(res.remaining)} item(s) could not be read (missing, unsupported or damaged files).`;
+          setMsg(`Embedded ${number(totalFilled)} media. ${reason}`);
+          break;
+        }
+        if (res.remaining === 0) break;
       }
       // Merge any newly discovered groups without wiping the list
       await quietMerge();
@@ -689,28 +682,87 @@ export function Duplicates() {
   };
 
   const effectiveThreshold = threshold ?? stats?.threshold ?? 0.92;
+  const totalFiles = useMemo(
+    () => displayGroups.reduce((sum, group) => sum + group.items.length, 0),
+    [displayGroups],
+  );
+  const heroStats = (stats || displayGroups.length > 0) ? (
+    <div className="photos-hero-stats" aria-label="Duplicates summary">
+      <span className="photos-stat-pill">
+        <strong>{number(totalGroups)}</strong>
+        <span>groups</span>
+      </span>
+      <span className="photos-stat-pill">
+        <strong>{number(totalFiles)}</strong>
+        <span>files</span>
+      </span>
+      {remaining > 0 && (
+        <span className="photos-stat-pill">
+          <strong>{number(remaining)}</strong>
+          <span>to embed</span>
+        </span>
+      )}
+    </div>
+  ) : undefined;
+
+  const heroActions = (
+    <>
+      <Button
+        type="button"
+        className="button small"
+        onClick={() => hardRefresh()}
+      >
+        <Icon name="restore" size={14} />
+        Refresh
+      </Button>
+      <Button
+        type="button"
+        className="button small primary"
+        disabled={backfilling || remaining === 0}
+        onClick={() => void backfill()}
+      >
+        <Icon name="spark" size={14} />
+        {backfilling
+          ? "Embedding…"
+          : remaining > 0
+            ? `Embed remaining (${number(remaining)})`
+            : "Embeddings complete"}
+      </Button>
+    </>
+  );
 
   return (
-    <>
-      <PageHeader
-        eyebrow="FIND COPIES FAST"
-        title="Duplicates"
-        description="Exact copies and visually similar photos/videos via DINOv2. Nothing is deleted automatically."
-      />
-
+    <ReviewPage
+      className="review-hub-page duplicates-hub-page"
+      title="Duplicates"
+      stats={heroStats}
+      action={heroActions}
+      rail={
+        <MediaFilterRail
+          label="Duplicate media type"
+          selected={mediaKind}
+          choices={[
+            { key: "all", label: t("common.all"), icon: "layers" },
+            { key: "photo", label: t("common.photos"), icon: "photo" },
+            { key: "video", label: t("common.videos"), icon: "video" },
+          ]}
+          onSelect={kind => {
+            if (kind !== "all" && kind !== "photo" && kind !== "video") return;
+            setMediaKind(kind);
+            setPage(1);
+            setSelected(new Set());
+            autoMarked.current = new Set();
+          }}
+        />
+      }
+    >
       {bootError && <ErrorNotice error={bootError} retry={hardRefresh} />}
-      {data && <Suspense fallback={null}><ResolverLauncher groups={displayGroups.filter((g) => g.suggestion) as unknown as ResolverGroup[]} /></Suspense>}
+      {data && <Suspense fallback={null}><ResolverLauncher groups={displayGroups.filter((group) => group.suggestion) as unknown as ResolverGroup[]} /></Suspense>}
 
-      <div className="tabs" role="group" aria-label="Duplicate media type" style={{ marginBottom: 16 }}>
-        {([['all', t('common.all')], ['photo', t('common.photos')], ['video', t('common.videos')]] as const).map(([kind, label]) => (
-          <Button key={kind} type="button" className={mediaKind === kind ? 'active' : ''} aria-pressed={mediaKind === kind}
-            onClick={() => { setMediaKind(kind); setPage(1); setSelected(new Set()); }}>{label}</Button>
-        ))}
-      </div>
-      <section className="dino-toolbar card-panel">
+      <section className="dino-toolbar" aria-label="Similarity and embedding settings">
         <div className="dino-toolbar-row">
           <label className="dino-threshold">
-            <span>Similarity</span>
+            <span>Similarity threshold</span>
             <input
               type="range"
               min={0.7}
@@ -719,29 +771,23 @@ export function Duplicates() {
               value={effectiveThreshold}
               onChange={(e) => setThreshold(parseFloat(e.target.value))}
             />
-            <strong>{(effectiveThreshold * 100).toFixed(0)}%</strong>
+            <strong className="dino-threshold-pill">{(effectiveThreshold * 100).toFixed(0)}%</strong>
           </label>
-          <div className="dino-toolbar-actions">
-            <Button
-              type="button"
-              className="button small"
-              onClick={() => hardRefresh()}
-            >
-              Refresh
-            </Button>
-            <Button
-              type="button"
-              className="button small primary"
-              disabled={backfilling || remaining === 0}
-              onClick={() => void backfill()}
-            >
-              {backfilling
-                ? "Embedding…"
-                : remaining > 0
-                  ? `Embed remaining (${number(remaining)})`
-                  : "Embeddings complete"}
-            </Button>
-          </div>
+          {stats && (
+            <div className="dino-progress-meta">
+              <span>
+                <strong>{number(filled)}</strong> / {number(total)} embedded
+                {quietUpdating ? " · updating…" : ""}
+              </span>
+              <span className="dino-device">
+                {stats.dino?.available
+                  ? `DINOv2 · ${stats.dino.device || "cpu"}`
+                  : stats.dino?.error
+                    ? "DINOv2 unavailable"
+                    : "DINOv2"}
+              </span>
+            </div>
+          )}
         </div>
 
         {stats && (
@@ -759,31 +805,14 @@ export function Duplicates() {
                 style={{ transform: `scaleX(${progress / 100})` }}
               />
             </div>
-            <div className="dino-progress-meta">
-              <span>
-                <strong>{number(filled)}</strong> / {number(total)} embedded
-              </span>
-              <span>
-                <strong>{number(totalGroups)}</strong> groups ·{" "}
-                {number(displayGroups.reduce((sum, group) => sum + group.items.length, 0))} files
-                {quietUpdating ? " · updating…" : ""}
-              </span>
-              <span className="dino-device">
-                {stats.dino?.available
-                  ? `DINOv2 · ${stats.dino.device || "cpu"}`
-                  : stats.dino?.error
-                    ? `DINOv2 unavailable`
-                    : "DINOv2"}
-              </span>
-            </div>
           </div>
         )}
-        {msg && <p className="dino-status-msg">{msg}</p>}
+        {msg && <p className="dino-status-msg" role="status">{msg}</p>}
       </section>
 
-      {booting && !groups.length && <Loading label="Scanning for duplicates" />}
+      {booting && !groups.length && <GallerySkeleton label="Scanning for duplicates" />}
 
-      {!booting && displayGroups.length === 0 && (
+      {!booting && !bootError && displayGroups.length === 0 && (
         <Empty
           icon="photo"
           title="No duplicates found"
@@ -795,13 +824,22 @@ export function Duplicates() {
         />
       )}
 
-      {totalGroups > 0 && (
+      {totalGroups > GROUPS_PER_PAGE && (
         <Pagination
           page={page}
           limit={GROUPS_PER_PAGE}
           total={totalGroups}
           onPage={goToPage}
         />
+      )}
+
+      {selected.size > 0 && (
+        <div className="dino-marked-bar" role="status">
+          <Icon name="check" size={16} />
+          <span><strong>{number(selected.size)}</strong> {selected.size === 1 ? "copy" : "copies"} marked for review</span>
+          <Button type="button" className="button small ghost" onClick={() => setSelected(new Set())}>Clear marks</Button>
+          <Button type="button" className="button small danger" onClick={() => requestDelete([...selected])}>Soft-delete marked</Button>
+        </div>
       )}
 
       <div className="dino-groups" ref={groupsRootRef}>
@@ -812,7 +850,7 @@ export function Duplicates() {
               selected={selected}
               onToggle={toggle}
               onSelectAll={selectAll}
-              onOpen={setViewer}
+              onOpen={(item: DupItem) => viewer.openIds(g.items.map(copy => copy.id), item.id)}
               onKeep={doKeep}
               onDelete={requestDelete}
               onReveal={doReveal}
@@ -832,16 +870,15 @@ export function Duplicates() {
         />
       )}
 
-      {viewer && <MediaViewer id={viewer.id} onClose={() => setViewer(null)} />}
 
       <ConfirmDialog
         open={!!confirmDelete}
         onClose={() => setConfirmDelete(null)}
-        title="Soft-delete media?"
-        description={`Soft-delete ${confirmDelete?.length ?? 0} file(s) from the index. Original files on disk are never removed by this action.`}
+        title={confirmDelete?.keepName ? "Keep this copy?" : "Soft-delete media?"}
+        description={`${confirmDelete?.keepName ? `Keep “${confirmDelete.keepName}” in the library. ` : ""}Soft-delete ${confirmDelete?.ids.length ?? 0} file(s) from the index. Original files stay on disk.`}
         label="Soft-delete"
         onConfirm={async () => {
-          if (confirmDelete) await doDelete(confirmDelete);
+          if (confirmDelete) await doDelete(confirmDelete.ids);
         }}
         success="Soft-deleted from index"
         refresh={false}
@@ -854,6 +891,7 @@ export function Duplicates() {
           setMoveDest("");
         }}
         title="Move files"
+        busy={action.busy}
       >
         <div className="dialog-body">
           <p className="muted small-text">
@@ -869,11 +907,13 @@ export function Duplicates() {
               placeholder="/Users/you/Pictures/Keep"
             />
           </label>
+          <ErrorNotice error={action.error} />
         </div>
         <div className="dialog-footer">
           <Button
             type="button"
             className="button"
+            disabled={action.busy}
             onClick={() => {
               setMoveIds(null);
               setMoveDest("");
@@ -884,13 +924,13 @@ export function Duplicates() {
           <Button
             type="button"
             className="button primary"
-            disabled={!moveDest.trim()}
+            disabled={!moveDest.trim() || action.busy}
             onClick={() => void doMove()}
           >
-            Move
+            {action.busy ? "Moving…" : "Move"}
           </Button>
         </div>
       </Dialog>
-    </>
+    </ReviewPage>
   );
 }

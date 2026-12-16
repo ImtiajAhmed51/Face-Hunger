@@ -11,7 +11,33 @@ ACTIVE = """f.deleted_at IS NULL AND m.deleted_at IS NULL AND m.missing=0
  AND f.review_state!='rejected'
  AND NOT EXISTS (SELECT 1 FROM exclusions e WHERE e.media_id=f.media_id AND e.person_id=f.person_id)
  AND NOT EXISTS (SELECT 1 FROM rejections r WHERE r.face_id=f.id AND r.person_id=f.person_id)"""
+# Two profile centroids this alike are one person split in two. Co-occurring (provably different)
+# people in measured video libraries stay below ~0.40; split halves of one person sit at 0.70-0.80.
+SPLIT_PROFILE_SIMILARITY = 0.65
 
+
+
+REP_CANDIDATES = 24
+
+
+def _cover(pool, centroid):
+    """The face shown for a person. A face you confirmed comes first (a still photo before a video
+    frame); without one, the face most like the person's typical (centroid) face among their sharper
+    faces, so a face that was only suggested, possibly someone else, is not what the person looks
+    like on their tile."""
+    if not pool:
+        return None
+    confirmed = [c for c in pool if c[0]]
+    if confirmed:
+        best = max(confirmed, key=lambda c: (c[2], c[1], -c[3]))
+        return best[3]
+    if centroid is None:
+        return max(pool, key=lambda c: (c[1], -c[3]))[3]
+    scored = [(float(c[4] @ centroid), c) for c in pool]
+    top = max(similarity for similarity, _ in scored)
+    # Among the faces about as typical as the best one, prefer a still photo and a sharper face.
+    near = [(similarity, c) for similarity, c in scored if similarity >= top - 0.05]
+    return max(near, key=lambda item: (item[1][2], item[0] + 0.2 * item[1][1]))[1][3]
 
 class Clustering:
     def __init__(self, db, store):
@@ -42,7 +68,7 @@ class Clustering:
     def _threshold(self, conn, value=None):
         if value is None:
             row = conn.execute("SELECT value FROM settings WHERE key='matching_threshold'").fetchone()
-            value = json.loads(row[0]) if row else 0.48
+            value = json.loads(row[0]) if row else 0.35
         value = float(value)
         if not 0.3 <= value <= 0.8:
             raise ValueError("matching_threshold must be between 0.3 and 0.8")
@@ -72,15 +98,18 @@ class Clustering:
                     "SELECT f.*, m.kind AS media_kind FROM faces f JOIN media m ON m.id=f.media_id "
                     f"WHERE f.person_id IN ({placeholders}) AND {ACTIVE} ORDER BY f.id", chunk)
                 while rows := cursor.fetchmany(256):
-                    for face in rows:
+                    batch, valid = self.store.read_many([f["embedding_offset"] for f in rows],
+                                                        [f["embedding_sha"] for f in rows])
+                    for k, face in enumerate(rows):
                         pid = face["person_id"]
-                        vector = self.store.read(face["embedding_offset"], face["embedding_sha"])
+                        # A damaged embedding raises exactly as before (read() gives the precise error).
+                        vector = batch[k] if valid[k] else self.store.read(face["embedding_offset"], face["embedding_sha"])
                         q = float(face["quality"] if face["quality"] is not None else 0.5)
                         if q >= .55 and float(face['detection'] or 0) >= .85:
                             self._remember_reference(references, pid, vector, q)
                         # Confirmed / manual faces get a modest quality boost so user
                         # corrections anchor the centroid more strongly.
-                        if face["review_state"] == "confirmed" or face["manual"]:
+                        if face["manual"]:   # yours; automatic confirmations get no extra weight
                             q = min(1.0, q + 0.15)
                         weight = max(0.15, q)
                         if pid not in sums:
@@ -92,17 +121,17 @@ class Clustering:
                         weight_sums[pid] += weight
                         counts[pid] += 1
                         unweighted_sums[pid] += vector
-                        # Prefer still photos over video frames for the person tile.
-                        is_photo = 1 if face["media_kind"] == "photo" else 0
-                        score = (
-                            is_photo,
-                            face["review_state"] == "confirmed",
-                            q,
-                            face["detection"],
-                            -face["id"],
-                        )
-                        if pid not in representatives or score > representatives[pid][0]:
-                            representatives[pid] = (score, face["id"])
+                        # Cover candidates: the person's sharper faces (kept with their vectors, at most
+                        # REP_CANDIDATES per person); the cover is chosen once the centroid is known.
+                        confirmed = bool(face["manual"])   # yours, not automatic confirmations
+                        candidate = (confirmed, q, face["media_kind"] == "photo", face["id"], vector)
+                        pool = representatives.setdefault(pid, [])
+                        if len(pool) < REP_CANDIDATES:
+                            pool.append(candidate)
+                        else:
+                            worst = min(range(len(pool)), key=lambda k: (pool[k][0], pool[k][1]))
+                            if (candidate[0], candidate[1]) > (pool[worst][0], pool[worst][1]):
+                                pool[worst] = candidate
                 for pid in chunk:
                     self._references[pid] = references.get(pid, [])
                     count = counts.get(pid, 0)
@@ -116,7 +145,7 @@ class Clustering:
                     conn.execute(
                         "UPDATE people SET centroid=?,face_count=?,representative_face_id=?,variance=? WHERE id=?",
                         (centroid.astype("<f4").tobytes() if centroid is not None else None,
-                         count, representatives[pid][1] if count else None, variance, pid))
+                         count, _cover(representatives.get(pid), centroid) if count else None, variance, pid))
                     if ids is not None and self._loaded_generation == generation:
                         if centroid is None:
                             self._cache.pop(pid, None)
@@ -314,11 +343,19 @@ class Clustering:
                 pid, similarity = eligible[0]
                 # Near ties are evidence for review, not a confident assignment.
                 # This conservative margin is provisional, not a calibrated score.
-                competitors = [score for other, score in candidates if other != pid]
-                if competitors and similarity - max(competitors) < 0.04:
-                    return None, min(1.0, similarity)
+                rivals = [(other, score) for other, score in candidates if other != pid]
+                if rivals and similarity - max(score for _, score in rivals) < 0.04:
+                    rival = max(rivals, key=lambda item: item[1])[0]
+                    # A tie between two profiles that are themselves alike is one person split in two
+                    # (auto-identity merges them later), not doubt between two people: assign it.
+                    split = (rival in self._cache
+                             and float(self._cache[pid][0] @ self._cache[rival][0]) >= SPLIT_PROFILE_SIMILARITY
+                             and not conn.execute("SELECT 1 FROM separate_people WHERE (person_a=? AND person_b=?) "
+                                                  "OR (person_a=? AND person_b=?)", (pid, rival, rival, pid)).fetchone())
+                    if not split:
+                        return None, min(1.0, similarity)
                 if self._match_model is not None:
-                    from .match_learning import probability, PROBABILITY_FLOOR
+                    from .match_learning import PROBABILITY_FLOOR, probability
                     # Missing query quality is outside the trained feature contract.
                     if face is not None and probability(self._match_model, similarity,
                                                          face['quality'], face['detection']) < PROBABILITY_FLOOR:

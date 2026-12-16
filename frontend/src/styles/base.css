@@ -120,7 +120,7 @@
   svg {
     flex-shrink: 0;
   }
-  :focus-visible {
+  :focus-visible:not(:where([data-pointer-focus] *)) {
     outline: 3px solid color-mix(in srgb, var(--teal) 70%, transparent);
     outline-offset: 3px;
     border-radius: var(--radius-xs);
@@ -161,9 +161,9 @@
   textarea:hover:not(:disabled) {
     border-color: color-mix(in srgb, var(--muted) 55%, transparent);
   }
-  input:focus-visible,
-  select:focus-visible,
-  textarea:focus-visible {
+  input:focus-visible:not(:where([data-pointer-focus] *)),
+  select:focus-visible:not(:where([data-pointer-focus] *)),
+  textarea:focus-visible:not(:where([data-pointer-focus] *)) {
     outline-width: 2px;
     outline-offset: 2px;
     box-shadow:

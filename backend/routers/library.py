@@ -7,7 +7,18 @@ import json
 from fastapi import APIRouter, HTTPException, Request
 
 from ..deps import db, services
-from ..schemas import AlbumBody, AlbumItemsBody, CollectionBody, FavoriteBody, MediaBatchBody
+from ..schemas import (
+    AlbumBody,
+    AlbumCreated,
+    AlbumItemsAdded,
+    AlbumItemsBody,
+    AlbumItemsRemoved,
+    AuditedChange,
+    CollectionBody,
+    FavoriteBody,
+    FavoritesChanged,
+    MediaBatchBody,
+)
 from ..services.library import UndoError
 from ..services.presenters import _require_csrf
 
@@ -23,7 +34,7 @@ def list_albums():
     return {"items": _lib().albums()}
 
 
-@router.post("/api/albums")
+@router.post("/api/albums", response_model=AlbumCreated)
 def create_album(body: AlbumBody, request: Request):
     _require_csrf(request)
     if not body.name.strip():
@@ -39,16 +50,19 @@ def get_album(album_id: int):
     return row
 
 
-@router.patch("/api/albums/{album_id}")
+@router.patch("/api/albums/{album_id}", response_model=AuditedChange)
 def rename_album(album_id: int, body: AlbumBody, request: Request):
     _require_csrf(request)
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "name required")
     try:
-        return _lib().rename_album(album_id, body.name.strip())
+        return _lib().rename_album(album_id, name)
     except KeyError as exc:
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.delete("/api/albums/{album_id}")
+@router.delete("/api/albums/{album_id}", response_model=AuditedChange)
 def delete_album(album_id: int, request: Request):
     _require_csrf(request)
     try:
@@ -57,7 +71,7 @@ def delete_album(album_id: int, request: Request):
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.post("/api/albums/{album_id}/items")
+@router.post("/api/albums/{album_id}/items", response_model=AlbumItemsAdded)
 def add_album_items(album_id: int, body: AlbumItemsBody, request: Request):
     _require_csrf(request)
     try:
@@ -66,7 +80,7 @@ def add_album_items(album_id: int, body: AlbumItemsBody, request: Request):
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.post("/api/albums/{album_id}/items/remove")
+@router.post("/api/albums/{album_id}/items/remove", response_model=AlbumItemsRemoved)
 def remove_album_items(album_id: int, body: AlbumItemsBody, request: Request):
     _require_csrf(request)
     try:
@@ -75,7 +89,7 @@ def remove_album_items(album_id: int, body: AlbumItemsBody, request: Request):
         raise HTTPException(404, str(exc)) from exc
 
 
-@router.post("/api/favorites")
+@router.post("/api/favorites", response_model=FavoritesChanged)
 def set_favorites(body: FavoriteBody, request: Request):
     _require_csrf(request)
     return _lib().set_favorite(body.media_ids, body.favorite)
@@ -91,7 +105,10 @@ def batch_delete(body: MediaBatchBody, request: Request):
 @router.post("/api/batch/restore")
 def batch_restore(body: MediaBatchBody, request: Request):
     _require_csrf(request)
-    return _lib().soft_delete(body.media_ids, False)
+    try:
+        return _lib().soft_delete(body.media_ids, False)
+    except UndoError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @router.get("/api/collections")
@@ -144,8 +161,20 @@ def memories():
 
 
 @router.get("/api/audit")
-def audit_log(limit: int = 100, before: int | None = None):
-    return {"items": _lib().audit(limit=max(1, min(limit, 500)), before=before)}
+def audit_log(limit: int = 100, page: int = 1, before: int | None = None):
+    safe_limit = max(1, min(limit, 500))
+    safe_page = max(1, page)
+    offset = 0 if before is not None else (safe_page - 1) * safe_limit
+    lib = _lib()
+    total = lib.audit_count(before=before)
+    items = lib.audit(limit=safe_limit, offset=offset, before=before)
+    return {
+        "items": items,
+        "total": total,
+        "page": safe_page,
+        "limit": safe_limit,
+        "pages": max(1, (total + safe_limit - 1) // safe_limit),
+    }
 
 
 @router.post("/api/audit/{entry_id}/undo")

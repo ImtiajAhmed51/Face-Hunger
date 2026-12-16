@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import json
 import shutil
+import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
 
 from .. import threshold_tuning
 from ..deps import cluster, config, db, services
-from ..media_processing import load_image
+from ..media_processing import load_image, write_thumbnail
 from ..ops.health import dir_usage
 from ..schemas import MaintenanceBody, SettingsPatch
 from ..services.presenters import (
@@ -19,6 +21,7 @@ from ..services.presenters import (
     _require_csrf,
     _settings,
 )
+from ..services.thumbnails import new_face_crop
 
 router = APIRouter()
 
@@ -57,6 +60,18 @@ def patch_settings(body: SettingsPatch, request: Request):
         raise HTTPException(400, "theme must be light, dark, or system")
     if "min_face_quality" in updates and not (0.0 <= updates["min_face_quality"] <= 1.0):
         raise HTTPException(400, "min_face_quality must be between 0 and 1")
+    if "review_confidence_threshold" in updates and not (0.4 <= updates["review_confidence_threshold"] <= 0.99):
+        raise HTTPException(400, "review_confidence_threshold must be between 0.4 and 0.99")
+    if "review_confidence_margin" in updates and not (0.0 <= updates["review_confidence_margin"] <= 0.5):
+        raise HTTPException(400, "review_confidence_margin must be between 0 and 0.5")
+    if "video_min_sharpness" in updates and not (0 <= updates["video_min_sharpness"] <= 400):
+        raise HTTPException(400, "video_min_sharpness must be between 0 and 400")
+    if "video_min_face_px" in updates and not (24 <= updates["video_min_face_px"] <= 200):
+        raise HTTPException(400, "video_min_face_px must be between 24 and 200")
+    if "video_min_pose" in updates and not (0 <= updates["video_min_pose"] <= 0.9):
+        raise HTTPException(400, "video_min_pose must be between 0 and 0.9")
+    if "video_min_detection" in updates and not (0.5 <= updates["video_min_detection"] <= 0.99):
+        raise HTTPException(400, "video_min_detection must be between 0.5 and 0.99")
     if "auto_confirm_threshold" in updates and not (0.3 <= updates["auto_confirm_threshold"] <= 0.95):
         raise HTTPException(400, "auto_confirm_threshold must be between 0.3 and 0.95")
     if updates.get("vlm_enabled") is False:
@@ -64,6 +79,11 @@ def patch_settings(body: SettingsPatch, request: Request):
     if "dino_similarity_threshold" in updates and not (0.5 <= updates["dino_similarity_threshold"] <= 0.999):
         raise HTTPException(400, "dino_similarity_threshold must be between 0.5 and 0.999")
 
+    if {"review_confidence_threshold", "review_confidence_margin", "review_auto_confirm"} & set(updates):
+        try:
+            services().schedule_confidence(delay=1.0)   # runs after the new values are saved below
+        except Exception:
+            pass
     with db.connect() as conn:
         for key, value in updates.items():
             conn.execute(
@@ -218,10 +238,17 @@ def maintenance(body: MaintenanceBody, request: Request):
                     rgb = np.ascontiguousarray(crop[:, :, ::-1])
                     img = Image.fromarray(rgb)
                     img.thumbnail((256, 256))
-                    out = thumb_dir / f"face-{fid}.jpg"
-                    img.save(str(out), format="JPEG", quality=85)
+                    out = new_face_crop(config.data_dir, fid)
+                    jpeg = io.BytesIO()
+                    img.save(jpeg, format="JPEG", quality=85)
 
                     with db.connect() as conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        current = conn.execute("SELECT media_id, embedding_sha, embedding_offset FROM faces WHERE id=?",
+                                               (fid,)).fetchone()
+                        if not current or tuple(current) != (face["media_id"], face["embedding_sha"], face["embedding_offset"]):
+                            continue
+                        write_thumbnail(out, jpeg.getvalue())
                         conn.execute(
                             "UPDATE faces SET thumbnail=? WHERE id=?",
                             (str(out), fid),
@@ -246,11 +273,18 @@ def maintenance(body: MaintenanceBody, request: Request):
 
     if action == "index":
         with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM jobs WHERE status IN ('running','paused') LIMIT 1").fetchone():
+                raise HTTPException(409, "Finish active jobs before clearing the AI index")
             conn.execute("DELETE FROM faces")
             conn.execute("DELETE FROM people")
             conn.execute("DELETE FROM exclusions")
             conn.execute("DELETE FROM separate_people")
             conn.execute("DELETE FROM rejections")
+            conn.execute("DELETE FROM settings WHERE key IN ('people_watermark','local_match_model','local_match_training')")
+            conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES ('face_index_generation',?)",
+                         (json.dumps(uuid.uuid4().hex),))
+            conn.execute("DELETE FROM assistant_dismissals")
             conn.execute("UPDATE media SET status='pending', error=NULL, indexed_at=NULL, thumbnail=NULL, duplicate_count=0")
         emb = config.data_dir / "embeddings.bin"
         if emb.is_file():
@@ -259,16 +293,9 @@ def maintenance(body: MaintenanceBody, request: Request):
         services().reopen_face_store()
         return {"ok": True, "cleared": "index"}
 
-    # reset
-    with db.connect() as conn:
-        for table in ("faces", "people", "exclusions", "separate_people", "rejections", "jobs", "media", "libraries"):
-            conn.execute(f"DELETE FROM {table}")
-    emb = config.data_dir / "embeddings.bin"
-    if emb.is_file():
-        emb.unlink()
-    thumb_dir = config.data_dir / "thumbnails"
-    if thumb_dir.is_dir():
-        shutil.rmtree(thumb_dir, ignore_errors=True)
-        thumb_dir.mkdir(parents=True, exist_ok=True)
-    services().reopen_face_store()
-    return {"ok": True, "cleared": "database"}
+    from ..ops.backup import BackupError, stage_fresh_library
+
+    try:
+        return stage_fresh_library(db, config.data_dir)
+    except BackupError as exc:
+        raise HTTPException(409, str(exc)) from exc

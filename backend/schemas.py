@@ -31,6 +31,8 @@ class MergeConfidentBody(BaseModel):
 
 class MergeBody(BaseModel):
     target_id: int
+    # Red conflicts (same picture, kept apart, different names) need this explicit confirmation.
+    acknowledge_conflicts: bool = False
 
 
 class MoveFacesBody(BaseModel):
@@ -41,6 +43,9 @@ class MoveFacesBody(BaseModel):
 
 class ReviewBody(BaseModel):
     decision: str  # yes | no
+    # Apply the decision to the same person's other unreviewed faces in this photo or video
+    # (same video track, or a near-identical face), so one answer is not asked again and again.
+    group: bool = False
 
 
 class BulkReviewBody(ReviewBody):
@@ -97,6 +102,13 @@ class SettingsPatch(BaseModel):
     multi_scale: Optional[bool] = None
     adaptive_video: Optional[bool] = None
     min_face_quality: Optional[float] = None
+    video_min_sharpness: Optional[float] = None
+    review_confidence_threshold: Optional[float] = None
+    review_confidence_margin: Optional[float] = None
+    review_auto_confirm: Optional[bool] = None
+    video_min_face_px: Optional[int] = None
+    video_min_pose: Optional[float] = None
+    video_min_detection: Optional[float] = None
     auto_confirm: Optional[bool] = None
     auto_identity: Optional[bool] = None
     auto_identity_level: Optional[Literal["conservative", "balanced", "aggressive"]] = None
@@ -139,6 +151,10 @@ class HybridSearchBody(BaseModel):
     deleted: bool = False
     similar_media_id: Optional[int] = None
     similar_face_id: Optional[int] = None
+    # How many clear faces are in the picture (photos: the whole photo; videos: the most in one frame).
+    # Both optional: a request without them behaves exactly as before.
+    faces_min: Optional[int] = Field(None, ge=0, le=50)
+    faces_max: Optional[int] = Field(None, ge=0, le=50)
     weights: dict[str, float] = Field(default_factory=dict)
     expansions: list[str] = Field(default_factory=list)  # alternative phrasings, fused at lower weight
     page: int = Field(1, ge=1)
@@ -197,6 +213,27 @@ class MomentSearchBody(BaseModel):
     text: str
     limit: int = Field(40, ge=1, le=200)
     people: list[int] = Field(default_factory=list)
+
+
+class AuditedChange(BaseModel):
+    audit_id: int | None
+
+
+class AlbumItemsAdded(AuditedChange):
+    added: int
+
+
+class AlbumCreated(AlbumItemsAdded):
+    album_id: int
+
+
+class AlbumItemsRemoved(AuditedChange):
+    removed: int
+
+
+class FavoritesChanged(AuditedChange):
+    changed: int
+    skipped_ids: list[int]
 
 
 class AlbumBody(BaseModel):

@@ -1,7 +1,7 @@
 import { Button } from "@/components/primitives/button";
-import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
-import { mutate, number } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useNavigate } from "react-router-dom";
+import { dateLabel, mutate, number } from "../api";
 import { useAction, useApp } from "../context";
 import { useResource } from "../hooks";
 import type { Dashboard, Engine } from "../types";
@@ -9,16 +9,17 @@ import { Icon } from "../components/Icon";
 import { Memories } from "../components/Memories";
 import type { IconName } from "../components/Icon";
 import { JobCard } from "../components/JobCard";
-import { MediaGrid } from "../components/MediaGrid";
-import { MediaViewer } from "../components/MediaViewer";
+import { useViewer } from "../contexts/ViewerContext";
 import {
   Badge,
   ErrorNotice,
-  Loading,
-  PageHeader,
-  SectionHeading,
+  GallerySkeleton,
+  Empty,
   Thumbnail,
 } from "../components/ui";
+import { PersonCard } from "../components/PersonCard";
+import { PhotosGridPreferences, SharedMediaGrid } from "../components/media/SharedMediaGrid";
+import type { Media } from "../types";
 
 export function EngineStatus({ engine }: { engine: Engine }) {
   const action = useAction();
@@ -44,6 +45,7 @@ export function EngineStatus({ engine }: { engine: Engine }) {
       <p>
         {engine.provider ?? "No provider loaded"} · {engine.model}
       </p>
+      <ErrorNotice error={action.error} />
       {engine.error && <ErrorNotice error={engine.error} />}
       {engine.state !== "ready" && (
         <Button
@@ -63,217 +65,362 @@ export function EngineStatus({ engine }: { engine: Engine }) {
   );
 }
 
+function greetingLabel() {
+  const hour = new Date().getHours();
+  if (hour < 5) return "Late night memories";
+  if (hour < 12) return "Good morning";
+  if (hour < 17) return "Good afternoon";
+  if (hour < 21) return "Good evening";
+  return "Tonight in your library";
+}
+
 export function Home() {
   const resource = useResource<Dashboard>("/dashboard");
   const { job } = useApp();
-  const [viewer, setViewer] = useState<number | null>(null);
+  const viewer = useViewer();
+  const navigate = useNavigate();
+  const [searchText, setSearchText] = useState("");
+  const [heroIdx, setHeroIdx] = useState(0);
+  const [heroPaused, setHeroPaused] = useState(false);
+
   useEffect(() => {
-    if (job?.status !== 'running') return;
-    const timer = setInterval(() => { if (!document.hidden) resource.reload(); }, 8000);
+    if (job?.status !== "running") return;
+    const timer = setInterval(() => {
+      if (!document.hidden) resource.reload();
+    }, 8000);
     return () => clearInterval(timer);
   }, [job?.status, resource.reload]);
+
   const data = resource.data;
+  const heroPool = (data?.recent_media ?? []).filter((m) => m.kind === "photo").slice(0, 6);
+  const heroLen = heroPool.length;
+
+  useEffect(() => {
+    if (heroLen <= 1 || heroPaused) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setHeroIdx((i) => (i + 1) % heroLen);
+    }, 5200);
+    return () => window.clearInterval(timer);
+  }, [heroLen, heroPaused]);
+
+  const activeIdx = heroLen ? heroIdx % heroLen : 0;
+  const heroCards = heroLen
+    ? [0, 1, 2].slice(0, heroLen).map((offset) => heroPool[(activeIdx + offset) % heroLen])
+    : [];
+
+
+  const featuredPeople = [...(data?.recent_people ?? [])].sort(
+    (a, b) => Number(Boolean(b.name?.trim())) - Number(Boolean(a.name?.trim())) || b.face_count - a.face_count,
+  );
+  const todayText = new Date().toLocaleDateString(undefined, {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  });
+
+  const submitSearch = (event: React.FormEvent) => {
+    event.preventDefault();
+    const q = searchText.trim();
+    navigate(q ? `/search?q=${encodeURIComponent(q)}` : "/search");
+  };
+
+  const counts: [string, number, IconName, string][] = data ? [
+    ["Photos", data.photos, "photo", "/photos"],
+    ["Videos", data.videos, "video", "/photos?view=videos"],
+    ["People", data.people, "people", "/people"],
+    ["Faces", data.faces, "spark", "/review"],
+  ] : [];
+  const destinations: [string, string, IconName, string, "emerald" | "amber" | "sky" | "violet" | "rose"][] = data ? [
+    ["Places Map", "Geotagged shots", "share", "/map", "emerald"],
+    ["Favorites", "Your best picks", "star", "/favorites", "amber"],
+    ["Events", "Trips & days", "calendar", "/events", "sky"],
+    ["Face Review", data.review_count ? `${number(data.review_count)} waiting` : "All caught up", "review", "/review", "violet"],
+    ["Duplicates", data.cleanup.duplicates ? `${number(data.cleanup.duplicates)} groups` : "Library tidy", "merge", "/duplicates", "rose"],
+  ] : [];
+  const cleanupCount = data ? data.cleanup.duplicates + data.cleanup.failed + data.cleanup.missing : 0;
+  const recentIds = useMemo(() => (data?.recent_media ?? []).map((m) => m.id), [data?.recent_media]);
+
   return (
-    <>
-      <PageHeader
-        eyebrow="A LITTLE CLOSER TO YOUR MEMORIES"
-        title="Your collection, connected."
-        description="Find the people. Keep the moments. Everything stays here."
-        actions={
-          <Link className="button" to="/settings">
-            <Icon name="plus" size={18} />
-            Add a library
-          </Link>
-        }
-      />
-      <ErrorNotice error={resource.error} retry={resource.reload} />
-      {resource.loading && !data && <Loading />}
-      {data && (
-        <>
-          <div className="stats-grid">
-            {(
-              [
-                ["Photos", data.photos, "photo", "/photos"],
-                ["Videos", data.videos, "video", "/videos"],
-                ["People", data.people, "people", "/people"],
-                ["Faces found", data.faces, "spark", "/review"],
-              ] as [string, number, IconName, string][]
-            ).map(([label, value, icon, to]) => (
-              <Link className="stat-card" to={to} key={label}>
-                <div>
-                  <span>{label}</span>
-                  <Icon name={icon} size={20} />
-                </div>
+    <section className="photos-page photos-bento-page overview-bento-page">
+      <header className="photos-hero-card overview-hero-card">
+        <div className="photos-hero-top">
+          <div className="photos-hero-title-group">
+            <h1>Overview</h1>
+            <span className="overview-greeting">{greetingLabel()} · {todayText}</span>
+          </div>
+          <div className="photos-hero-actions">
+            <Link className="button primary small" to="/photos">
+              <Icon name="photo" size={15} />
+              Open photos
+            </Link>
+            <Link className="button small" to="/settings">
+              <Icon name="settings" size={15} />
+              Settings
+            </Link>
+          </div>
+        </div>
+        {data && (
+          <nav className="photos-hero-stats overview-stat-nav" aria-label="Library counts">
+            {counts.map(([label, value, icon, to]) => (
+              <Link className="photos-stat-pill overview-stat-pill" to={to} key={to}>
+                <Icon name={icon} size={14} />
                 <strong>{number(value)}</strong>
-                <span className="stat-link">
-                  Explore
-                  <Icon name="arrow" size={14} />
-                </span>
+                <span>{label}</span>
               </Link>
             ))}
-          </div>
-          {!data.photos && !data.videos ? (
-            <section className="welcome-hero">
-              <div className="welcome-copy">
-                <span className="eyebrow">
-                  START WITH A FOLDER. FIND A STORY.
-                </span>
-                <h2>
-                  A place for every
-                  <br />
-                  <em>familiar face.</em>
-                </h2>
-                <p>
-                  Bring your photos and videos together without moving a single
-                  file. Face Hunger finds the faces, you make the connections.
-                </p>
-                <Link className="button primary" to="/settings">
-                  <Icon name="folder" size={18} />
-                  Connect your first library
-                  <Icon name="arrow" size={16} />
+          </nav>
+        )}
+        <form
+          className="search-hero-form overview-search-form"
+          role="search"
+          aria-label="Search your library"
+          onSubmit={submitSearch}
+        >
+          <Icon name="search" size={18} />
+          <input
+            type="search"
+            aria-label="Search your collection"
+            autoComplete="off"
+            placeholder="Search people, dates, or filenames..."
+            value={searchText}
+            onChange={(event) => setSearchText(event.target.value)}
+          />
+          {searchText && (
+            <Button
+              type="button"
+              className="icon-button search-hero-clear"
+              aria-label="Clear search"
+              onClick={() => setSearchText("")}
+            >
+              <Icon name="close" size={16} />
+            </Button>
+          )}
+          <Button className="button primary search-hero-submit" type="submit">
+            <span>Search</span>
+            <Icon name="arrow" size={15} />
+          </Button>
+        </form>
+      </header>
+
+      <div className="photos-results photos-stage-card overview-stage-card">
+        <ErrorNotice error={resource.error} retry={resource.reload} />
+        {resource.loading && !data && <GallerySkeleton label="Loading overview" />}
+        {data && (
+          <>
+            <nav className="overview-quick-grid" aria-label="Quick destinations">
+              {destinations.map(([label, detail, icon, to, tone]) => (
+                <Link className={`overview-quick-tile overview-tone-${tone}`} to={to} key={to} title={detail}>
+                  <span className="overview-quick-icon" aria-hidden="true">
+                    <Icon name={icon} size={18} />
+                  </span>
+                  <span className="overview-quick-copy">
+                    <strong>{label}</strong>
+                    <small>{detail}</small>
+                  </span>
+                  <Icon name="chevronRight" size={15} />
                 </Link>
-                <span className="privacy-caption">
-                  <Icon name="shield" size={14} />
-                  No uploads. No cloud. Just your memories.
-                </span>
-              </div>
-              <div className="paper-art" aria-hidden="true">
-                <div className="art-orbit" />
-                <div className="art-card art-back">
-                  <Icon name="video" size={44} />
-                </div>
-                <div className="art-card art-front">
-                  <div className="art-frame">
-                    <div className="art-head" />
-                    <div className="art-shoulders" />
-                    <i />
-                    <i />
-                    <i />
-                    <i />
+              ))}
+            </nav>
+
+            {!data.photos && !data.videos ? (
+              <Empty
+                icon="photo"
+                title="Your library is empty"
+                description="Connect a folder to index photos and videos on this device."
+              >
+                <Link className="button primary" to="/settings">Connect your first library</Link>
+              </Empty>
+            ) : (
+              <>
+                {heroCards.length > 0 && (
+                  <section
+                    className="overview-section overview-highlights"
+                    aria-label="Recent highlights"
+                    onMouseEnter={() => setHeroPaused(true)}
+                    onMouseLeave={() => setHeroPaused(false)}
+                    onFocus={() => setHeroPaused(true)}
+                    onBlur={(event) => {
+                      if (!event.currentTarget.contains(event.relatedTarget)) setHeroPaused(false);
+                    }}
+                  >
+                    <header className="overview-section-head">
+                      <div>
+                        <h2>Highlights</h2>
+                        <p className="overview-section-sub">Featured moments from your library</p>
+                      </div>
+                      {heroLen > 1 && (
+                        <div className="overview-highlights-controls">
+                          <Button
+                            type="button"
+                            className="icon-button small"
+                            aria-label="Previous highlight"
+                            onClick={() => setHeroIdx((i) => (i - 1 + heroLen) % heroLen)}
+                          >
+                            <Icon name="chevronLeft" size={16} />
+                          </Button>
+                          <div className="overview-carousel-dots" role="group" aria-label="Featured highlights">
+                            {heroPool.map((item, i) => (
+                              <button
+                                key={item.id}
+                                type="button"
+                                aria-label={`Highlight ${i + 1}`}
+                                aria-current={i === activeIdx ? "true" : undefined}
+                                onClick={() => setHeroIdx(i)}
+                              />
+                            ))}
+                          </div>
+                          <Button
+                            type="button"
+                            className="icon-button small"
+                            aria-label="Next highlight"
+                            onClick={() => setHeroIdx((i) => (i + 1) % heroLen)}
+                          >
+                            <Icon name="chevronRight" size={16} />
+                          </Button>
+                        </div>
+                      )}
+                    </header>
+                    <div className="overview-highlights-grid">
+                      {heroCards.map((item) => {
+                        const label = item.people.slice(0, 2).map((p) => p.display_name).join(", ") || item.name;
+                        const captured = item.captured_at ? dateLabel(item.captured_at) : "";
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            className="overview-highlight-card"
+                            aria-label={`Open ${label}`}
+                            onClick={() => viewer.openIds(recentIds, item.id)}
+                          >
+                            <Thumbnail src={`/api/media/${item.id}/thumbnail?size=480`} alt="" icon={item.kind} eager />
+                            <span className="overview-highlight-scrim" aria-hidden="true" />
+                            <span className="overview-highlight-meta">
+                              <strong>{label}</strong>
+                              {captured && <span>{captured}</span>}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+
+                <Memories />
+
+                <section className="overview-section overview-people" aria-labelledby="overview-people-heading">
+                  <header className="overview-section-head">
+                    <div>
+                      <h2 id="overview-people-heading">People</h2>
+                      <p className="overview-section-sub">Familiar faces across your photos and videos</p>
+                    </div>
+                    <Link className="gh-view-all" to="/people">
+                      See all <Icon name="chevronRight" size={15} />
+                    </Link>
+                  </header>
+                  {featuredPeople.length ? (
+                    <div className="overview-people-grid people-virtual">
+                      {featuredPeople.map((person) => (
+                        <PersonCard key={person.id} person={person} tabIndex={0} />
+                      ))}
+                    </div>
+                  ) : (
+                    <Empty icon="people" title="No people indexed yet" description="People appear here as faces are grouped." />
+                  )}
+                </section>
+
+                <section className="overview-section overview-recent" aria-labelledby="overview-recent-heading">
+                  <header className="overview-section-head">
+                    <div>
+                      <h2 id="overview-recent-heading">Recent moments</h2>
+                      <p className="overview-section-sub">Most recently indexed photos and videos</p>
+                    </div>
+                    <Link className="gh-view-all" to="/photos">
+                      View all <Icon name="chevronRight" size={15} />
+                    </Link>
+                  </header>
+                  {data.recent_media.length ? (
+                    <PhotosGridPreferences>
+                      <PreviewGrid items={data.recent_media} label="Recent moments" />
+                    </PhotosGridPreferences>
+                  ) : (
+                    <Empty icon="photo" title="No recent moments" description="Indexed photos and videos appear here." />
+                  )}
+                </section>
+              </>
+            )}
+
+            <section className="overview-section overview-system" aria-label="Library status">
+              <JobCard />
+              <div className="overview-status-grid">
+                <div className="overview-status-card">
+                  <div className="overview-status-head">
+                    <div className="overview-status-title">
+                      <span className="overview-status-icon overview-tone-violet" aria-hidden="true">
+                        <Icon name="review" size={18} />
+                      </span>
+                      <div>
+                        <h2>Face review</h2>
+                        <p className="overview-section-sub">
+                          {data.review_count
+                            ? `${number(data.review_count)} faces ready for a quick check`
+                            : "Face recognition is up to date"}
+                        </p>
+                      </div>
+                    </div>
+                    <Badge tone={data.review_count ? "amber" : "teal"}>
+                      {data.review_count ? `${number(data.review_count)} waiting` : "Up to date"}
+                    </Badge>
                   </div>
-                  <span>A familiar face.</span>
-                </div>
-                <div className="art-note">made of moments</div>
-                <div className="art-star">+</div>
-              </div>
-            </section>
-          ) : (
-            <>
-              <section className="home-search">
-                <div>
-                  <span className="eyebrow">THE PEOPLE MAKE THE PICTURE</span>
-                  <h2>A face. A name. A moment.</h2>
-                </div>
-                <Link className="home-search-link" to="/search">
-                  <Icon name="search" />
-                  <span>Search your memories, naturally...</span>
-                  <kbd>/</kbd>
-                </Link>
-              </section>
-              <Memories />
-              {data.recent_people.length > 0 && (
-                <section className="home-section">
-                  <SectionHeading
-                    title="Familiar faces"
-                    meta="The people in your collection"
-                    to="/people"
-                  />
-                  <div className="people-strip">
-                    {data.recent_people.map((person) => (
-                      <Link
-                        className="person-mini"
-                        key={person.id}
-                        to={`/people/${person.id}`}
-                      >
-                        <Thumbnail
-                          src={
-                            person.representative_face_id
-                              ? `/api/faces/${person.representative_face_id}/thumbnail`
-                              : null
-                          }
-                          alt={person.display_name}
-                          icon="people"
-                        />
-                        <strong>{person.display_name}</strong>
-                        <span>{number(person.face_count)} faces</span>
+                  <div className="overview-status-actions">
+                    <Link className={`button small ${data.review_count ? "primary" : ""}`} to="/review">
+                      <Icon name="review" size={15} />
+                      {data.review_count ? "Review now" : "Open review"}
+                    </Link>
+                    {cleanupCount > 0 && (
+                      <Link className="button small" to="/cleanup">
+                        <Icon name="cleanup" size={15} />
+                        Cleanup ({number(cleanupCount)})
                       </Link>
-                    ))}
+                    )}
                   </div>
-                </section>
-              )}
-              {data.recent_media.length > 0 && (
-                <section className="home-section">
-                  <SectionHeading
-                    title="From your collection"
-                    meta="Recently indexed photos and videos"
-                    to="/photos"
-                  />
-                  <MediaGrid items={data.recent_media} onOpen={setViewer} />
-                </section>
-              )}
-            </>
-          )}
-          <div className="home-bottom">
-            <section className="review-callout">
-              <div className="callout-icon">
-                <Icon name="review" size={26} />
+                </div>
+
+                <div className="overview-status-card">
+                  <div className="overview-status-head">
+                    <div className="overview-status-title">
+                      <span className="overview-status-icon overview-tone-sky" aria-hidden="true">
+                        <Icon name="spark" size={18} />
+                      </span>
+                      <div>
+                        <h2>On-device processing</h2>
+                        <p className="overview-section-sub">Private face recognition &amp; indexing</p>
+                      </div>
+                    </div>
+                    <Link className="gh-view-all" to="/settings">
+                      Settings <Icon name="chevronRight" size={14} />
+                    </Link>
+                  </div>
+                  <EngineStatus engine={data.engine} />
+                </div>
               </div>
-              <span className="eyebrow">A HUMAN TOUCH</span>
-              <h2>
-                {data.review_count
-                  ? `${number(data.review_count)} faces could use your eye.`
-                  : "You know them best."}
-              </h2>
-              <p>
-                {data.review_count
-                  ? "A quick yes or no makes your local collection more accurate. Your corrections always come first."
-                  : "When the engine is unsure, a quick review helps it put a name to the right face."}
-              </p>
-              <Link className="text-link" to="/review">
-                {data.review_count ? "Start a quick review" : "Open review"}
-                <Icon name="arrow" size={16} />
-              </Link>
             </section>
-            <section className="local-panel">
-              <span className="eyebrow">BUILT TO STAY PRIVATE</span>
-              <h3>
-                Your memories.
-                <br />
-                Your machine.
-              </h3>
-              <p>
-                Originals stay in their folders. Face recognition runs locally.
-                You stay in control.
-              </p>
-              <EngineStatus engine={data.engine} />
-            </section>
-          </div>
-          {job && <JobCard />}
-          {!!(
-            data.cleanup.failed +
-            data.cleanup.missing +
-            data.cleanup.duplicates
-          ) && (
-            <Link className="cleanup-nudge" to="/cleanup">
-              <Icon name="cleanup" />
-              <span>
-                {number(data.cleanup.duplicates)} duplicate candidates ·{" "}
-                {number(data.cleanup.failed)} failed files ·{" "}
-                {number(data.cleanup.missing)} missing files
-              </span>
-              <strong>Keep things tidy</strong>
-              <Icon name="arrow" size={16} />
-            </Link>
-          )}
-          {viewer !== null && (
-            <MediaViewer
-              id={viewer}
-              ids={data.recent_media.map((item) => item.id)}
-              onClose={() => setViewer(null)}
-            />
-          )}
-        </>
-      )}
-    </>
+          </>
+        )}
+      </div>
+    </section>
   );
+}
+
+function PreviewGrid({ items, label, onOpen, previewRow = false }: { previewRow?: boolean; items: Media[]; label: string; onOpen?: (item: Media) => void }) {
+  const source = useMemo(() => ({
+    count: items.length,
+    getItem: (index: number) => items[index],
+    getItemAt: async (index: number) => items[index],
+    onRange: () => {},
+  }), [items]);
+  const aspects = useMemo(() => items.map(item => item.width && item.height ? item.width / item.height : 1), [items]);
+  return <SharedMediaGrid compact previewRow={previewRow} source={source} aspects={aspects} label={label}
+    onOpen={onOpen && ((_index, item) => onOpen(item))}
+    describe={item => [item.people.slice(0, 2).map(person => person.display_name).join(", "),
+      item.captured_at && dateLabel(item.captured_at)].filter(Boolean).join(" · ")} />;
 }

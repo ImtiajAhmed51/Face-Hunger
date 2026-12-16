@@ -3,19 +3,19 @@ import { queryString } from "../api";
 import { useAnimatedList, useResource, useSelection } from "../hooks";
 import type { Face, Page } from "../types";
 import { FaceActions, FaceTile } from "./FaceActions";
-import { MediaViewer } from "./MediaViewer";
-import { Empty, ErrorNotice, Loading, Pagination } from "./ui";
+import { useViewer } from "../contexts/ViewerContext";
+import { Empty, ErrorNotice, GallerySkeleton, Pagination } from "./ui";
 
 export function DeletedFaces({ personId }: { personId?: number }) {
   const [page, setPage] = useState(1);
   const path = `/review?${queryString({ deleted: true, person_id: personId, page, limit: 30 })}`;
   const resource = useResource<Page<Face>>(path);
   const selection = useSelection(path);
-  const [viewer, setViewer] = useState<Face | null>(null);
+  const viewer = useViewer();
   const items = resource.data?.items ?? [];
   const animatedFaces = useAnimatedList(items, (face) => face.id);
   return (
-    <section>
+    <section className="collection">
       <div className="collection-bar">
         <label className="check-label">
           <input
@@ -38,7 +38,7 @@ export function DeletedFaces({ personId }: { personId?: number }) {
       />
       <ErrorNotice error={resource.error} retry={resource.reload} />
       {resource.loading && !resource.data ? (
-        <Loading label="Loading deleted faces" />
+        <GallerySkeleton label="Loading deleted faces" />
       ) : resource.data && !items.length ? (
         <Empty
           icon="restore"
@@ -53,7 +53,7 @@ export function DeletedFaces({ personId }: { personId?: number }) {
                 face={face}
                 selected={selection.selected.has(face.id)}
                 onSelect={() => selection.toggle(face.id)}
-                onOpen={() => setViewer(face)}
+                onOpen={() => viewer.openIds(null, face.media_id, { timestamp: face.timestamp, paused: true, faceId: face.id })}
               />
             </div>
           ))}
@@ -67,13 +67,7 @@ export function DeletedFaces({ personId }: { personId?: number }) {
           onPage={setPage}
         />
       )}
-      {viewer && (
-        <MediaViewer
-          id={viewer.media_id}
-          timestamp={viewer.timestamp}
-          onClose={() => setViewer(null)}
-        />
-      )}
+      
     </section>
   );
 }
@@ -84,12 +78,12 @@ export function PersonFaces({ personId }: { personId: number }) {
   const path = `/people/${personId}/faces?${queryString({ page, limit: 60, deleted })}`;
   const resource = useResource<Page<Face>>(deleted ? null : path);
   const selection = useSelection(path);
-  const [viewer, setViewer] = useState<Face | null>(null);
+  const viewer = useViewer();
   const faces = resource.data?.items ?? [];
   const loading = resource.loading;
   const animatedActive = useAnimatedList(faces, (face) => face.id);
   return (
-    <section>
+    <section className="collection">
       <div className="collection-filters">
         <label className="check-label">
           <input
@@ -139,7 +133,7 @@ export function PersonFaces({ personId }: { personId: number }) {
             retry={resource.reload}
           />
           {loading ? (
-            <Loading label="Loading this person's faces" />
+            <GallerySkeleton label="Loading this person's faces" />
           ) : !faces.length && !resource.error ? (
             <Empty
               icon="people"
@@ -154,7 +148,7 @@ export function PersonFaces({ personId }: { personId: number }) {
                     face={face}
                     selected={selection.selected.has(face.id)}
                     onSelect={() => selection.toggle(face.id)}
-                    onOpen={() => setViewer(face)}
+                    onOpen={() => viewer.openIds([...new Set(faces.map((item) => item.media_id))], face.media_id, { timestamp: face.timestamp, paused: true, faceId: face.id })}
                   />
                 </div>
               ))}
@@ -170,14 +164,7 @@ export function PersonFaces({ personId }: { personId: number }) {
           )}
         </>
       )}
-      {viewer && (
-        <MediaViewer
-          id={viewer.media_id}
-          timestamp={viewer.timestamp}
-          ids={[...new Set(faces.map((face) => face.media_id))]}
-          onClose={() => setViewer(null)}
-        />
-      )}
+      
     </section>
   );
 }

@@ -1,7 +1,10 @@
 """usearch HNSW index with atomic persistence and a catch-up watermark.
 
 The index is a cache: the vector file + database rows are the source of
-truth. ``meta`` records the highest row id folded into the saved index and
+truth. A saved index is opened memory-mapped (usearch ``view``): it opens
+instantly and its pages are file-backed, so macOS can drop them under memory
+pressure instead of swapping. A view is read-only (and ``remove`` on one
+crashes the process), so the first change loads a private, writable copy. ``meta`` records the highest row id folded into the saved index and
 a checksum of the rows at or below it, so on load we either apply only the
 new rows (the common case) or rebuild when earlier rows changed.
 """
@@ -30,6 +33,7 @@ class AnnIndex:
         self.lock = threading.RLock()
         self.meta: dict = {}
         self.dirty = 0
+        self.viewed = False
         self.index = self._new()
 
     def _new(self):
@@ -47,13 +51,21 @@ class AnnIndex:
                         or meta.get("format") != 2 or meta.get("metric") != "cos"
                         or meta.get("sha256") != self._digest(self.path)):
                     return False
-                index = self._Index.restore(str(self.path))
+                index = self._Index.restore(str(self.path), view=True)
                 if index is None or index.ndim != self.dim or len(index) != meta.get("count"):
                     return False
             except Exception:
                 return False
-            self.index, self.meta, self.dirty = index, meta, 0
+            self.index, self.meta, self.dirty, self.viewed = index, meta, 0, True
             return True
+
+    def _writable(self) -> None:
+        """Swap a memory-mapped (read-only) index for a writable in-memory copy before changing it."""
+        if self.viewed:
+            index = self._Index.restore(str(self.path), view=False)
+            if index is None or len(index) != len(self.index):
+                raise RuntimeError(f"Could not reopen {self.path.name} for writing")
+            self.index, self.viewed = index, False
 
     @staticmethod
     def _digest(path: Path) -> str:
@@ -62,6 +74,10 @@ class AnnIndex:
 
     def save(self, **meta) -> None:
         with self.lock:
+            if self.viewed:
+                # Unchanged since it was opened from this very file: refresh the metadata only.
+                self._write_meta({**self.meta, **meta})
+                return
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".usearch.tmp")
             self.index.save(str(tmp))
@@ -69,18 +85,21 @@ class AnnIndex:
                 os.fsync(saved.fileno())
             digest = self._digest(tmp)
             os.replace(tmp, self.path)
-            self.meta = {**self.meta, **meta, "dim": self.dim, "dtype": self.dtype, "count": len(self.index),
-                         "format": 2, "metric": "cos", "sha256": digest}
-            tmp_meta = self.meta_path.with_suffix(".tmp")
-            tmp_meta.write_text(json.dumps(self.meta))
-            with tmp_meta.open("rb") as saved:
-                os.fsync(saved.fileno())
-            os.replace(tmp_meta, self.meta_path)
+            self._write_meta({**self.meta, **meta, "dim": self.dim, "dtype": self.dtype, "count": len(self.index),
+                              "format": 2, "metric": "cos", "sha256": digest})
             self.dirty = 0
+
+    def _write_meta(self, meta: dict) -> None:
+        self.meta = meta
+        tmp_meta = self.meta_path.with_suffix(".tmp")
+        tmp_meta.write_text(json.dumps(self.meta))
+        with tmp_meta.open("rb") as saved:
+            os.fsync(saved.fileno())
+        os.replace(tmp_meta, self.meta_path)
 
     def reset(self) -> None:
         with self.lock:
-            self.index, self.meta, self.dirty = self._new(), {}, 0
+            self.index, self.meta, self.dirty, self.viewed = self._new(), {}, 0, False
 
     # -- mutation --------------------------------------------------------
     def upsert(self, keys: Iterable[int], vectors: np.ndarray) -> None:
@@ -96,6 +115,7 @@ class AnnIndex:
             raise ValueError("Cannot index zero vectors")
         vectors = np.ascontiguousarray(vectors / norms[:, None], dtype=np.float32)
         with self.lock:
+            self._writable()
             present = keys[self.index.contains(keys)] if len(self.index) else keys[:0]
             if len(present):
                 self.index.remove(present)
@@ -109,6 +129,7 @@ class AnnIndex:
                 return 0
             present = keys[self.index.contains(keys)]
             if len(present):
+                self._writable()
                 self.index.remove(present)
                 self.dirty += len(present)
             return int(len(present))

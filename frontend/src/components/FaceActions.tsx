@@ -1,3 +1,4 @@
+import { MediaFilterRail } from "./MediaFilterRail";
 import { Button } from "@/components/primitives/button";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -8,6 +9,7 @@ import type { Face, Person } from "../types";
 import { Badge, ConfirmDialog, Dialog, ErrorNotice, Thumbnail } from "./ui";
 import { Icon } from "./Icon";
 import { PersonPicker } from "./PersonPicker";
+import { faceThumb } from "../lib/faceThumb";
 
 export function FaceTile({
   face,
@@ -29,7 +31,7 @@ export function FaceTile({
           aria-label={`Open source for ${face.display_name}, face ${face.id}`}
         >
           <Thumbnail
-            src={`/api/faces/${face.id}/thumbnail`}
+            src={faceThumb(face.id)}
             alt={face.display_name}
             icon="people"
           />
@@ -128,22 +130,10 @@ export function MoveFacesDialog({
             Correct an identity, or split these faces into their own person.
             Original photos and videos stay untouched.
           </p>
-          <div className="segmented" role="group" aria-label="Move destination">
-            <Button
-              type="button"
-              aria-pressed={mode === "existing"}
-              onClick={() => setMode("existing")}
-            >
-              Existing person
-            </Button>
-            <Button
-              type="button"
-              aria-pressed={mode === "new"}
-              onClick={() => setMode("new")}
-            >
-              Split into new person
-            </Button>
-          </div>
+          <MediaFilterRail label="Move destination" selected={mode} choices={[
+            { key: "existing", label: "Existing person", icon: "people" },
+            { key: "new", label: "Split into new person", icon: "plus" },
+          ]} onSelect={key => setMode(key as typeof mode)} />
           {mode === "new" ? (
             <label className="field">
               New person's name <span className="muted">(optional)</span>
@@ -184,6 +174,7 @@ export function MoveFacesDialog({
             Cancel
           </Button>
           <Button
+            type="submit"
             className="button primary"
             disabled={
               action.busy || !faces.length || (mode === "existing" && !target)

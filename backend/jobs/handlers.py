@@ -259,13 +259,36 @@ def make_auto_identity(services):
         from .. import auto_identity
 
         settings = services.db.settings()
-        if not settings.get("auto_identity", True) and not ctx.payload.get("force"):
+        if not settings.get("auto_identity", False) and not ctx.payload.get("force"):
             return {"processed": 1, "total": 1, "merged": 0, "skipped": "disabled"}
         ctx.progress(force=True, phase="matching identities", processed=0, total=1)
         level = ctx.payload.get("level") or settings.get("auto_identity_level", "balanced")
         result = auto_identity.run(services, level=level, apply=True, checkpoint=ctx.checkpoint)
         return {"processed": 1, "total": 1, "merged": result["merged"], "level": level}
 
+    return handler
+
+
+def make_find_people(services):
+    """After a scan: place faces without a person into people, all together (backend/reidentify.py).
+    Nothing already in a person moves. One undoable history entry per run that changed something."""
+    def handler(ctx: JobContext):
+        import json as _json
+        settings = services.db.settings()
+        threshold = float(settings.get("matching_threshold") or 0.35)
+        newest = services.db.one("SELECT COALESCE(MAX(id), 0) AS m FROM faces")["m"]
+        ctx.progress(phase="finding people")
+        result = services.library.reidentify(threshold, only_unassigned=True, checkpoint=ctx.checkpoint)
+        with services.db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT value FROM settings WHERE key='face_index_generation'").fetchone()
+            generation = _json.loads(row[0]) if row else None
+            if generation != settings.get("face_index_generation"):
+                return {"skipped": "index changed"}
+            conn.execute("INSERT INTO settings(key, value) VALUES ('people_watermark', ?) "
+                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (_json.dumps(int(newest)),))
+        services.cluster.invalidate()
+        return {k: v for k, v in result.items() if isinstance(v, (int, float, bool, str)) or v is None}
     return handler
 
 
@@ -333,12 +356,15 @@ def make_album_generate(services):
 
 def register_all(services) -> None:
     jobs = services.jobs
+    from ..services.face_dataset import run_dataset
+    jobs.register("face_dataset", lambda ctx: run_dataset(services, ctx))
     jobs.register("album_generate", make_album_generate(services))
     jobs.register("package_import", make_package_import(services))
     jobs.register("sidecar_sync", make_sidecar_sync(services))
     jobs.register("video_analysis", make_video_analysis(services))
     jobs.register("event_detection", make_event_detection(services))
     jobs.register("auto_identity", make_auto_identity(services))
+    jobs.register("find_people", make_find_people(services))
     jobs.register("quality_scoring", make_quality_scoring(services))
     jobs.register("metadata_backfill", make_metadata_backfill(services))
     jobs.register("integrity_check", make_integrity_check(services))

@@ -4,6 +4,7 @@ import { timeLabel } from "../api";
 import { useResource } from "../hooks";
 import { useT } from "../i18n";
 import { Thumbnail } from "./ui";
+import { faceThumb } from "../lib/faceThumb";
 
 interface Segment { start: number; end: number }
 export interface VideoDetail {
@@ -15,11 +16,17 @@ export interface VideoDetail {
 }
 
 /** Person lanes over the timeline (face markers), timestamp chips. */
-export function VideoInsights({ mediaId, duration, video, onSeek }: {
+export function VideoInsights({ mediaId, duration, video, onSeek, aspect = null }: {
   mediaId: number; duration: number | null; video: RefObject<HTMLVideoElement | null>; onSeek: (t: number) => void;
+  /** The video's width / height, so scene stills keep its shape. */
+  aspect?: number | null;
 }) {
   const t = useT();
   const detail = useResource<VideoDetail>(`/media/${mediaId}/video`);
+  // Videos not analysed yet have no scene keyframes: show the storyboard (evenly spaced frames,
+  // made once on the server and cached) so every video has scenes.
+  const needStoryboard = !!detail.data && !detail.data.keyframes.length;
+  const storyboard = useResource<{ frames: { i: number; t: number }[] }>(needStoryboard ? `/media/${mediaId}/storyboard` : null);
   const [now, setNow] = useState(0);
   useEffect(() => {
     // Media events do not bubble, but they can be captured at the document; this keeps working
@@ -35,8 +42,12 @@ export function VideoInsights({ mediaId, duration, video, onSeek }: {
     };
   }, [video]);
   const data = detail.data;
-  if (!data || (!data.people.length && !data.keyframes.length)) return null;
-  const total = Math.max(duration ?? 0, ...data.keyframes.map((k) => k.t), ...data.people.flatMap((p) => p.segments.map((s) => s.end)), 1);
+  const scenes = !data ? [] : data.keyframes.length
+    ? data.keyframes.map((k) => ({ key: `k${k.id}`, t: k.t, url: `/api/keyframes/${k.id}/image?media=${mediaId}` }))
+    : (storyboard.data?.frames ?? []).map((f) => ({ key: `s${f.i}`, t: f.t, url: `/api/media/${mediaId}/storyboard/${f.i}?t=${f.t}` }));
+  if (!data || (!data.people.length && !scenes.length && !storyboard.loading)) return null;
+  const total = Math.max(duration ?? 0, ...scenes.map((k) => k.t), ...data.people.flatMap((p) => p.segments.map((s) => s.end)), 1);
+  const shape = aspect && Number.isFinite(aspect) && aspect > 0 ? Math.min(3, Math.max(0.4, aspect)) : 16 / 9;
   const pct = (v: number) => `${Math.min(100, (v / total) * 100)}%`;
   return (
     <section className="metadata-section video-insights" aria-labelledby={`video-insights-${mediaId}`}>
@@ -44,7 +55,7 @@ export function VideoInsights({ mediaId, duration, video, onSeek }: {
       {data.people.map((person) => (
         <div key={person.person_id} className="video-lane">
           <div className="video-lane-head">
-            <Thumbnail src={`/api/faces/${person.best_face_id}/thumbnail`} alt="" icon="people" />
+            <Thumbnail src={faceThumb(person.best_face_id)} alt="" icon="people" />
             <strong>{person.display_name}</strong>
 
           </div>
@@ -65,17 +76,22 @@ export function VideoInsights({ mediaId, duration, video, onSeek }: {
           </div>
         </div>
       ))}
-      {data.keyframes.length > 0 && (
+      {(scenes.length > 0 || storyboard.loading) && (
         <>
           <h4 className="field-label">{t("video.scenes")}</h4>
-          <div className="video-keyframes">
-            {data.keyframes.map((k) => (
-              <Button key={k.id} onClick={() => onSeek(k.t)} aria-label={t("video.seek", { time: timeLabel(k.t) })}
-                className={now >= k.t ? "passed" : ""}>
-                <img src={`/api/keyframes/${k.id}/image`} alt="" loading="lazy" />
-                <span>{timeLabel(k.t)}</span>
-              </Button>
-            ))}
+          {!scenes.length && <p className="video-scenes-loading" aria-live="polite">…</p>}
+          <div className={`video-keyframes${shape < 1 ? " is-portrait" : ""}`} style={{ ["--scene-aspect" as string]: String(shape) }}>
+            {scenes.map((k, index) => {
+              // The scene playing now: the last one that started at or before the playhead.
+              const current = now > 0 && now >= k.t && (index === scenes.length - 1 || now < scenes[index + 1].t);
+              return (
+                <Button key={k.key} onClick={() => onSeek(k.t)} aria-label={t("video.seek", { time: timeLabel(k.t) })}
+                  aria-current={current ? "true" : undefined} className={current ? "current" : ""}>
+                  <img src={k.url} alt="" loading="lazy" />
+                  <span>{timeLabel(k.t)}</span>
+                </Button>
+              );
+            })}
           </div>
         </>
       )}

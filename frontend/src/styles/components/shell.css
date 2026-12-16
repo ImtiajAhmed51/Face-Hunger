@@ -87,7 +87,6 @@
       var(--inset),
       0 8px 22px -8px color-mix(in srgb, #1a2b48 22%, transparent),
       0 2px 6px -2px color-mix(in srgb, var(--teal) 18%, transparent);
-    transform: translateY(-1px);
   }
   .button:active:not(:disabled) {
     transform: translateY(0) scale(0.98);
@@ -408,7 +407,6 @@
     background: var(--glass);
     color: var(--ink);
     border-color: var(--glass-edge);
-    transform: translateX(2px);
   }
   .nav-link.active {
     background: var(--selected);
@@ -453,21 +451,6 @@
   .sidebar-bottom {
     margin-top: auto;
     padding-top: 28px;
-  }
-  .sidebar-note {
-    font-size: var(--text-sm);
-    line-height: 1.75;
-    padding: 16px 13px 24px;
-    color: var(--muted);
-  }
-  .sidebar-note span,
-  .sidebar-note em {
-    display: block;
-  }
-  .sidebar-note em {
-    color: var(--ink);
-    font-style: normal;
-    font-weight: 550;
   }
   .sidebar-job,
   .local-status {

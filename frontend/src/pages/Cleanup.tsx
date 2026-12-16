@@ -1,13 +1,15 @@
+import { ReviewPage } from "../components/review/ReviewPage";
+import { MediaFilterRail } from "../components/MediaFilterRail";
 import { Button } from "@/components/primitives/button";
-import { Fragment, useState } from "react";
-import { Link } from "react-router-dom";
+import { Fragment, useEffect, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { batch, mutate, number } from "../api";
 import { useAction, useApp } from "../context";
 import { useResource, useSelection } from "../hooks";
-import type { Cleanup as CleanupData, Library, Media, Person } from "../types";
-import { Icon } from "../components/Icon";
+import type { Cleanup as CleanupData, CleanupCounts, Library, Media, Person } from "../types";
+import { Icon, type IconName } from "../components/Icon";
 import { MediaCollection, MediaGrid } from "../components/MediaGrid";
-import { MediaViewer } from "../components/MediaViewer";
+import { useViewer } from "../contexts/ViewerContext";
 import { DeletedFaces } from "../components/PersonFaces";
 import {
   Badge,
@@ -15,10 +17,11 @@ import {
   Dialog,
   Empty,
   ErrorNotice,
-  Loading,
-  PageHeader,
+  GallerySkeleton,
   Thumbnail,
 } from "../components/ui";
+import { faceThumb } from "../lib/faceThumb";
+import { MergePlanDialog } from "../components/MergePreview";
 
 function DuplicatePair({
   a,
@@ -56,7 +59,7 @@ function DuplicatePair({
               <Thumbnail
                 src={
                   person.representative_face_id
-                    ? `/api/faces/${person.representative_face_id}/thumbnail`
+                    ? faceThumb(person.representative_face_id)
                     : null
                 }
                 alt={person.display_name}
@@ -69,14 +72,16 @@ function DuplicatePair({
         ))}
       </div>
       <div className="duplicate-details">
-        {confidence && (
-          <Badge tone={confidence === "high" ? "teal" : confidence === "medium" ? "amber" : "red"}>
-            {confidence === "high" ? "Very likely same" : confidence === "medium" ? "Probably same" : "Maybe same"}
-          </Badge>
-        )}{" "}
-        <Badge tone="amber">Cosine score {similarity.toFixed(2)}</Badge>
-        <p>{evidence ? `Compared using ${evidence.a_media} and ${evidence.b_media} separate appearances.` : "Could these be the same person?"}</p>
-        <p className="muted small-text">This score is not the probability that they are the same person.</p>
+        <div className="duplicate-badges">
+          {confidence && (
+            <Badge tone={confidence === "high" ? "teal" : confidence === "medium" ? "amber" : "red"}>
+              {confidence === "high" ? "Very likely same" : confidence === "medium" ? "Probably same" : "Maybe same"}
+            </Badge>
+          )}
+          <Badge tone="amber">Cosine score {similarity.toFixed(2)}</Badge>
+        </div>
+        <p className="duplicate-evidence">{evidence ? `Compared using ${evidence.a_media} and ${evidence.b_media} separate appearances.` : "Could these be the same person?"}</p>
+        <p className="muted small-text duplicate-disclaimer">This score is not the probability that they are the same person.</p>
         <label className="field">
           Keep this profile when merging
           <select
@@ -118,24 +123,16 @@ function DuplicatePair({
           </Button>
         </div>
       </div>
-      <ConfirmDialog
-        open={merge}
-        onClose={() => setMerge(false)}
-        title="Merge these people?"
-        description={`All faces in ${source.display_name} (#${source.id}) will move to ${destination.display_name} (#${destination.id}). The destination profile is kept. You can split individual faces later if needed.`}
-        label="Merge people"
-        danger={false}
-        onConfirm={() =>
-          mutate(`/people/${source.id}/merge`, { target_id: destination.id })
-        }
-        success="People merged."
-      />
+      {merge && (
+        <MergePlanDialog merges={[{ source, target: destination }]} onClose={() => setMerge(false)}
+          onDone={() => { setMerge(false); setGone(true); onSkipped?.(); }} />
+      )}
     </article>
   );
 }
 
 function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
-  const [viewer, setViewer] = useState<number | null>(null);
+  const viewer = useViewer();
   const [remove, setRemove] = useState(false);
   const [retry, setRetry] = useState(false);
   const [library, setLibrary] = useState("");
@@ -147,9 +144,11 @@ function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
   const { job } = useApp();
   const active = !!job && ["running", "queued", "paused"].includes(job.status);
   return (
-    <section>
+    <section className="collection cleanup-issues">
       <div className="issue-help">
-        <Icon name={missing ? "folder" : "alert"} />
+        <span className="issue-help-icon" aria-hidden="true">
+          <Icon name={missing ? "folder" : "alert"} size={18} />
+        </span>
         <p>
           {missing
             ? "Reconnect the drive or restore files to their original paths, then run Check library health. Removing a record only changes the local index."
@@ -160,6 +159,7 @@ function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
         <label className="check-label">
           <input
             type="checkbox"
+            ref={node => { if (node) node.indeterminate = selection.selected.size > 0 && selection.selected.size < items.length; }}
             disabled={!items.length}
             checked={
               !!items.length &&
@@ -169,6 +169,7 @@ function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
           />
           Select listed files
         </label>
+        <span className="people-count-pill" role="status">{number(selection.selected.size)} selected · {number(items.length)} listed</span>
         <div className="inline-actions">
           {!missing && (
             <Button
@@ -197,7 +198,7 @@ function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
           items={items}
           selected={selection.selected}
           onSelect={selection.toggle}
-          onOpen={setViewer}
+          onOpen={(id: number) => viewer.openIds(items.map((item) => item.id), id)}
         />
       ) : (
         <Empty
@@ -214,13 +215,7 @@ function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
           }
         />
       )}
-      {viewer !== null && (
-        <MediaViewer
-          id={viewer}
-          ids={items.map((item) => item.id)}
-          onClose={() => setViewer(null)}
-        />
-      )}
+
       <ConfirmDialog
         open={remove}
         onClose={() => setRemove(false)}
@@ -268,7 +263,7 @@ function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
               retry={libraries.reload}
             />
             {libraries.loading ? (
-              <Loading label="Loading libraries" />
+              <GallerySkeleton label="Loading libraries" />
             ) : (
               <label className="field">
                 Library
@@ -297,6 +292,7 @@ function IssueMedia({ items, missing }: { items: Media[]; missing?: boolean }) {
               Cancel
             </Button>
             <Button
+              type="submit"
               className="button primary"
               disabled={action.busy || !library || active}
             >
@@ -326,6 +322,7 @@ function SoftOriginalsPanel({
   onPurgeAll: () => void;
 }) {
   const action = useAction();
+  const [deletingItem, setDeletingItem] = useState<typeof items[number] | null>(null);
   const totalBytes = items.reduce((s, i) => s + (i.size || 0), 0);
   if (!items.length) {
     return (
@@ -338,50 +335,53 @@ function SoftOriginalsPanel({
   }
   return (
     <div className="soft-originals-panel">
-      <div className="inline-actions" style={{ marginBottom: "1rem", flexWrap: "wrap", gap: "0.5rem" }}>
-        <p className="muted small-text" style={{ flex: 1, margin: 0, minWidth: "12rem" }}>
+      <ErrorNotice error={action.error} />
+      <div className="collection-bar cleanup-backups-toolbar">
+        <p className="muted small-text">
           {items.length} soft-kept file{items.length === 1 ? "" : "s"} ·{" "}
           {(totalBytes / (1024 * 1024)).toFixed(1)} MB on disk. Restore puts the
           original back in place (converted MP4 is kept as *.lfs_converted backup).
         </p>
-        <Button
-          className="button"
-          disabled={action.busy}
-          onClick={() =>
-            void action.run(async () => {
-              const result = await mutate<{ restored: number; failed: unknown[] }>(
-                "/media/soft-originals/restore-all",
-                {},
-              );
-              onChanged();
-              const failed = result?.failed?.length ?? 0;
-              if (failed) {
-                throw new Error(
-                  `Restored ${result?.restored ?? 0}; ${failed} failed. Check paths and retry.`,
+        <div className="inline-actions">
+          <Button
+            className="button"
+            disabled={action.busy}
+            onClick={() =>
+              void action.run(async () => {
+                const result = await mutate<{ restored: number; failed: unknown[] }>(
+                  "/media/soft-originals/restore-all",
+                  {},
                 );
-              }
-            }, "All originals restored to their previous paths.")
-          }
-        >
-          <Icon name="restore" size={16} />
-          Restore all
-        </Button>
-        <Button className="button danger" onClick={onPurgeAll} disabled={action.busy}>
-          <Icon name="trash" size={16} />
-          Delete all permanently
-        </Button>
+                onChanged();
+                const failed = result?.failed?.length ?? 0;
+                if (failed) {
+                  throw new Error(
+                    `Restored ${result?.restored ?? 0}; ${failed} failed. Check paths and retry.`,
+                  );
+                }
+              }, "All originals restored to their previous paths.")
+            }
+          >
+            <Icon name="restore" size={16} />
+            Restore all
+          </Button>
+          <Button className="button danger" onClick={onPurgeAll} disabled={action.busy}>
+            <Icon name="trash" size={16} />
+            Delete all permanently
+          </Button>
+        </div>
       </div>
       <div className="soft-originals-list">
         {items.map((item) => (
           <article key={`${item.media_id}:${item.original_path}`} className="soft-original-row">
             <div className="soft-original-info">
               <strong title={item.original_path}>{item.original_name}</strong>
-              <span className="muted small-text">
+              <span className="muted small-text soft-original-meta">
                 Media #{item.media_id}
                 {item.media_name ? ` · ${item.media_name}` : ""} ·{" "}
                 {(item.size / (1024 * 1024)).toFixed(1)} MB
               </span>
-              <span className="muted small-text" title={item.original_path}>
+              <span className="muted small-text soft-original-path" title={item.original_path}>
                 {item.original_path}
               </span>
             </div>
@@ -407,12 +407,7 @@ function SoftOriginalsPanel({
               <Button
                 className="button small danger"
                 disabled={action.busy}
-                onClick={() =>
-                  void action.run(async () => {
-                    await mutate(`/media/${item.media_id}/soft-original`, undefined, "DELETE");
-                    onChanged();
-                  }, "Original permanently deleted.")
-                }
+                onClick={() => setDeletingItem(item)}
               >
                 Delete forever
               </Button>
@@ -420,6 +415,19 @@ function SoftOriginalsPanel({
           </article>
         ))}
       </div>
+      <ConfirmDialog
+        open={deletingItem !== null}
+        onClose={() => setDeletingItem(null)}
+        title="Delete original forever?"
+        description={`Permanently delete ${deletingItem?.original_name ?? deletingItem?.media_name ?? "this original"} from disk. This cannot be undone.`}
+        label="Delete forever"
+        onConfirm={async () => {
+          if (!deletingItem) return;
+          await mutate(`/media/${deletingItem.media_id}/soft-original`, undefined, "DELETE");
+          onChanged();
+        }}
+        success="Original permanently deleted."
+      />
     </div>
   );
 }
@@ -437,12 +445,15 @@ function ConvertedBackupsPanel({
     size: number;
     media_id: number | null;
     media_name: string | null;
+    kind?: "playback_cache" | "unverified_backup";
   }[];
   onChanged: () => void;
   onPurgeAll: () => void;
 }) {
   const action = useAction();
+  const [deletingBackup, setDeletingBackup] = useState<typeof items[number] | null>(null);
   const totalBytes = items.reduce((s, i) => s + (i.size || 0), 0);
+  const hasPlaybackCopies = items.some(item => item.kind === "playback_cache");
   if (!items.length) {
     return (
       <Empty
@@ -454,192 +465,236 @@ function ConvertedBackupsPanel({
   }
   return (
     <div className="soft-originals-panel">
-      <div className="inline-actions" style={{ marginBottom: "1rem", flexWrap: "wrap", gap: "0.5rem" }}>
-        <p className="muted small-text" style={{ flex: 1, margin: 0, minWidth: "12rem" }}>
+      <ErrorNotice error={action.error} />
+      <div className="collection-bar cleanup-backups-toolbar">
+        <p className="muted small-text">
           {items.length} converted backup{items.length === 1 ? "" : "s"} ·{" "}
-          {(totalBytes / (1024 * 1024)).toFixed(1)} MB. Includes generated playback copies and older restore backups. Deleting a playback copy frees space; converting again requires your confirmation.
+          {(totalBytes / (1024 * 1024)).toFixed(1)} MB. Older backups without a verified conversion record are kept for manual review.
         </p>
-        <Button className="button danger" onClick={onPurgeAll} disabled={action.busy}>
-          <Icon name="trash" size={16} />
-          Delete all permanently
-        </Button>
+        <div className="inline-actions">
+          <Button className="button danger" onClick={onPurgeAll} disabled={action.busy || !hasPlaybackCopies}>
+            <Icon name="trash" size={16} />
+            Delete playback copies
+          </Button>
+        </div>
       </div>
       <div className="soft-originals-list">
         {items.map((item) => (
           <article key={item.path} className="soft-original-row">
             <div className="soft-original-info">
               <strong title={item.path}>{item.name}</strong>
-              <span className="muted small-text">
+              <span className="muted small-text soft-original-meta">
                 {item.media_id != null ? `Media #${item.media_id}` : "Unlinked"}
                 {item.media_name ? ` · ${item.media_name}` : ""} ·{" "}
                 {(item.size / (1024 * 1024)).toFixed(1)} MB
               </span>
-              <span className="muted small-text" title={item.path}>
+              <span className="muted small-text soft-original-path" title={item.path}>
                 {item.path}
               </span>
             </div>
             <div className="inline-actions">
-              <Button
+              {item.kind === "playback_cache" ? <Button
                 className="button small danger"
                 disabled={action.busy}
-                onClick={() =>
-                  void action.run(async () => {
-                    await mutate("/media/converted-backups/delete", { path: item.path });
-                    onChanged();
-                  }, "Converted backup deleted.")
-                }
+                onClick={() => setDeletingBackup(item)}
               >
                 Delete forever
-              </Button>
+              </Button> : <span className="muted small-text">Review manually</span>}
             </div>
           </article>
         ))}
       </div>
+      <ConfirmDialog
+        open={deletingBackup !== null}
+        onClose={() => setDeletingBackup(null)}
+        title="Delete converted backup forever?"
+        description={`Permanently delete ${deletingBackup?.name ?? "this backup"} from disk. Your original file stays unchanged.`}
+        label="Delete forever"
+        onConfirm={async () => {
+          if (!deletingBackup) return;
+          await mutate("/media/converted-backups/delete", { path: deletingBackup.path });
+          onChanged();
+        }}
+        success="Converted backup deleted."
+      />
     </div>
   );
 }
 
 
-function FaceTools({ diagnostics, onChanged }: { diagnostics?: Record<string, number>; onChanged: () => void }) {
-  const action = useAction();
-  const [nonfaces, setNonfaces] = useState<{ found: number; reasons: Record<string, number> } | null>(null);
-  const [plan, setPlan] = useState<{ would_merge: number } | null>(null);
-  const [level, setLevel] = useState<"conservative" | "balanced" | "aggressive">("balanced");
-  return (
-    <div className="health-line" style={{ flexDirection: "column", alignItems: "flex-start", gap: 10 }}>
-      <strong>Face tools</strong>
-      <span className="muted small-text">
-        Auto-organize runs by itself after every scan. It merges people who are the same individual, never merges
-        people who appear together in one frame, and every merge can be undone.
-      </span>
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-        <select aria-label="Auto-organize strictness" value={level} onChange={(event) => setLevel(event.target.value as typeof level)}>
-          <option value="conservative">Conservative (fewest mistakes)</option>
-          <option value="balanced">Balanced (recommended)</option>
-          <option value="aggressive">Aggressive (merges the most)</option>
-        </select>
-        <Button
-          className="button primary"
-          disabled={action.busy}
-          onClick={() =>
-            void action.run(async () => {
-              const result = await mutate<{ merged: number }>("/cleanup/auto-identity", { apply: true, level });
-              onChanged();
-              return result;
-            }, "Auto-organize finished. Merged people can be undone from Health → Activity.")
-          }
-        >
-          {action.busy ? "Working..." : "Auto-organize now"}
-        </Button>
-      </div>
-      {diagnostics && (
-        <span className="muted small-text">
-          Scanned {number(diagnostics.people ?? 0)} people ({number(diagnostics.people_with_crops ?? 0)} with usable crops),
-          compared {number(diagnostics.pairs_compared ?? 0)} pairs; {number(diagnostics.below_threshold ?? 0)} too different,
-          {" "}{number(diagnostics.same_frame ?? 0)} appear together in one frame, {number(diagnostics.marked_separate ?? 0)} marked "not the same".
-        </span>
-      )}
-      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-        <Button
-          className="button"
-          disabled={action.busy}
-          onClick={() =>
-            void action.run(async () => {
-              setNonfaces(await mutate<{ found: number; reasons: Record<string, number> }>("/cleanup/nonfaces", { apply: false }));
-            }, "Non-face scan finished.")
-          }
-        >
-          1. Scan for non-faces
-        </Button>
-        {!!nonfaces?.found && (
-          <Button
-            className="button"
-            disabled={action.busy}
-            onClick={() =>
-              void action.run(async () => {
-                await mutate("/cleanup/nonfaces", { apply: true });
-                setNonfaces(null);
-                onChanged();
-              }, `Rejected ${nonfaces.found} likely non-faces. You can undo this.`)
-            }
-          >
-            Reject {number(nonfaces.found)} non-faces
-          </Button>
-        )}
-        <Button
-          className="button"
-          disabled={action.busy}
-          onClick={() =>
-            void action.run(async () => {
-              setPlan(await mutate<{ would_merge: number }>("/cleanup/merge-confident", { apply: false }));
-            }, "Merge preview ready.")
-          }
-        >
-          2. Preview confident merges
-        </Button>
-        {!!plan?.would_merge && (
-          <Button
-            className="button"
-            disabled={action.busy}
-            onClick={() =>
-              void action.run(async () => {
-                await mutate("/cleanup/merge-confident", { apply: true });
-                setPlan(null);
-                onChanged();
-              }, `Merged ${plan.would_merge} very-likely duplicate people. Each merge can be undone.`)
-            }
-          >
-            Merge {number(plan.would_merge)} very-likely duplicates
-          </Button>
-        )}
-      </div>
-      {nonfaces && (
-        <span className="muted small-text">
-          {nonfaces.found
-            ? `Found ${number(nonfaces.found)} likely non-faces: ${Object.entries(nonfaces.reasons).map(([k, v]) => `${v} ${k}`).join(", ")}.`
-            : "No likely non-faces found."}
-        </span>
-      )}
-    </div>
-  );
-}
+type TabKey = "failed" | "missing" | "deleted" | "people" | "originals" | "converted";
+const TABS: { key: TabKey; label: string; icon: IconName }[] = [
+  { key: "failed", label: "Failed files", icon: "alert" },
+  { key: "missing", label: "Missing files", icon: "folder" },
+  { key: "deleted", label: "Deleted records", icon: "trash" },
+  { key: "people", label: "Duplicate people", icon: "people" },
+  { key: "originals", label: "Kept originals", icon: "restore" },
+  { key: "converted", label: "Conversion backups", icon: "layers" },
+];
+type PossiblePeople = CleanupData["possible_people"];
+type SoftOriginalItem = Parameters<typeof SoftOriginalsPanel>[0]["items"][number];
+type ConvertedItem = Parameters<typeof ConvertedBackupsPanel>[0]["items"][number];
 
+/**
+ * Cleanup, one tab at a time. The page opens with quick counts only; each tab loads its own data when you
+ * open it (the face comparison and the folder scans take seconds, so they never hold up the page).
+ * The open tab is kept in the address (#/cleanup?tab=…), so each tab can be linked and reloaded.
+ */
 export function Cleanup() {
-  const resource = useResource<CleanupData>("/cleanup");
-  const [tab, setTab] = useState<
-    "duplicates" | "failed" | "missing" | "deleted" | "originals" | "converted"
-  >("duplicates");
-  const [purgeOriginalsOpen, setPurgeOriginalsOpen] = useState(false);
-  const [purgeConvertedOpen, setPurgeConvertedOpen] = useState(false);
-  const [deletedTab, setDeletedTab] = useState<"faces" | "media">("faces");
+  const [params, setParams] = useSearchParams();
+  const tab: TabKey = TABS.find((t) => t.key === params.get("tab"))?.key ?? "failed";
+  const setTab = (key: TabKey) => setParams((p) => { const next = new URLSearchParams(p); next.set("tab", key); return next; }, { replace: true });
+  // Tabs opened once stay counted: their (cached) results feed the counts at the top.
+  const [visited, setVisited] = useState<Set<TabKey>>(() => new Set([tab]));
+  useEffect(() => { setVisited((v) => (v.has(tab) ? v : new Set(v).add(tab))); }, [tab]);
+  const summary = useResource<CleanupCounts>("/cleanup/summary");
+  const people = useResource<{ items: PossiblePeople }>(visited.has("people") ? "/cleanup/people" : null);
+  const originals = useResource<{ items: SoftOriginalItem[] }>(visited.has("originals") ? "/cleanup/originals" : null);
+  const converted = useResource<{ items: ConvertedItem[] }>(visited.has("converted") ? "/cleanup/converted" : null);
   const action = useAction();
-  const data = resource.data;
+  const counts = summary.data;
+  const count = (key: TabKey): number | null => {
+    if (key === "people") return people.data ? people.data.items.length : null;
+    if (key === "originals") return originals.data ? originals.data.items.length : null;
+    if (key === "converted") return converted.data ? converted.data.items.length : null;
+    if (!counts) return null;
+    return key === "failed" ? counts.failed : key === "missing" ? counts.missing : counts.deleted_faces;
+  };
+  return (
+    <ReviewPage
+      className="review-hub-page cleanup-hub-page"
+      title="Cleanup"
+      stats={
+        counts && (
+          <div className="photos-hero-stats" aria-label="Cleanup summary">
+            <span className="photos-stat-pill">
+              <strong>{number(counts.failed)}</strong> Failed
+            </span>
+            <span className="photos-stat-pill">
+              <strong>{number(counts.missing)}</strong> Missing
+            </span>
+            <span className="photos-stat-pill">
+              <strong>{number(counts.deleted_faces)}</strong> Deleted faces
+            </span>
+            <span className="photos-stat-pill">
+              <strong>{number(counts.low_confidence)}</strong> Low confidence
+            </span>
+          </div>
+        )
+      }
+      action={
+        <>
+          <Button
+            className="button primary cleanup-health-btn"
+            disabled={action.busy}
+            onClick={() => void action.run(() => mutate("/cleanup/check"), "Library health check completed.")}
+          >
+            <Icon name="shield" size={16} />
+            {action.busy ? "Checking…" : "Check library health"}
+          </Button>
+          <Link className="button photos-organize" to="/duplicates">
+            <Icon name="merge" size={16} />
+            Duplicates
+          </Link>
+          <Link className="button photos-organize" to="/review">
+            <Icon name="review" size={16} />
+            Face review
+            {counts && counts.unreviewed > 0 ? (
+              <span className="cleanup-action-count">{number(counts.unreviewed)}</span>
+            ) : null}
+          </Link>
+        </>
+      }
+      rail={
+        <MediaFilterRail
+          label="Cleanup category"
+          selected={tab}
+          choices={TABS.map(({ key, label, icon }) => {
+            const total = count(key);
+            return { key, icon, label: total == null ? label : `${label} · ${number(total)}`, accessibleLabel: label };
+          })}
+          onSelect={key => {
+            const next = TABS.find(item => item.key === key);
+            if (next) setTab(next.key);
+          }}
+        />
+      }
+    >
+      <ErrorNotice error={action.error} />
+      <ErrorNotice error={summary.error} retry={summary.reload} />
+      <section className="cleanup-panel" aria-label={TABS.find(item => item.key === tab)?.label}>
+        {tab === "failed" && <FilesTab key="failed" kind="failed" />}
+        {tab === "missing" && <FilesTab key="missing" kind="missing" />}
+        {tab === "deleted" && <DeletedTab />}
+        {tab === "people" && <PeopleTab resource={people} />}
+        {tab === "originals" && <OriginalsTab resource={originals} />}
+        {tab === "converted" && <ConvertedTab resource={converted} />}
+      </section>
+    </ReviewPage>
+  );
+}
+
+type Loaded<T> = { data?: T; loading: boolean; error: string; reload: () => void };
+
+function FilesTab({ kind }: { kind: "failed" | "missing" }) {
+  const list = useResource<{ items: Media[] }>(`/cleanup/files?kind=${kind}`);
   return (
     <>
-      <PageHeader
-        eyebrow="A LITTLE CARE GOES A LONG WAY"
-        title="Room to remember"
-        description="Bring duplicate people together. Find missing files. Keep your collection healthy. Media duplicates live in the Duplicates tab."
-        actions={
-          <Button
-            className="button"
-            disabled={action.busy}
-            onClick={() =>
-              void action.run(
-                () => mutate("/cleanup/check"),
-                "Library health check completed.",
-              )
-            }
-          >
-            <Icon name="shield" size={17} />
-            {action.busy ? "Checking..." : "Check library health"}
-          </Button>
-        }
-      />
+      <ErrorNotice error={list.error} retry={list.reload} />
+      {list.loading && !list.data && <GallerySkeleton label={kind === "failed" ? "Finding files that failed" : "Finding missing files"} />}
+      {list.data && <IssueMedia items={list.data.items} missing={kind === "missing"} />}
+    </>
+  );
+}
+
+function PeopleTab({ resource }: { resource: Loaded<{ items: PossiblePeople }> }) {
+  const pairs = resource.data?.items ?? [];
+  return (
+    <>
       <ErrorNotice error={resource.error} retry={resource.reload} />
+      {resource.loading && !resource.data && <GallerySkeleton label="Comparing faces between people — this takes a few seconds" />}
+      {resource.data && (pairs.length ? (
+        <>
+          <div className="issue-help cleanup-people-note">
+            <span className="issue-help-icon" aria-hidden="true">
+              <Icon name="people" size={18} />
+            </span>
+            <p>
+              Pairs are ranked by how alike their best face crops are. Use{" "}
+              <strong>Skip / not the same</strong> to hide a pair forever
+              and load fresher suggestions. Merge only when you are sure.
+              For photo/video file duplicates, open the{" "}
+              <Link to="/duplicates">Duplicates</Link> tab.
+            </p>
+          </div>
+          <div className="duplicate-grid">
+            {pairs.map((pair) => (
+              <DuplicatePair
+                key={`${pair.a.id}:${pair.b.id}`}
+                {...pair}
+                onSkipped={() => resource.reload()}
+              />
+            ))}
+          </div>
+        </>
+      ) : (
+        <Empty
+          icon="people"
+          title="Every connection has its own place"
+          description="No strong duplicate suggestions right now. After you skip noisy pairs or run a new scan, better matches can appear here. Photo and video duplicates are in the Duplicates tab."
+        />
+      ))}
+    </>
+  );
+}
+
+function OriginalsTab({ resource }: { resource: Loaded<{ items: SoftOriginalItem[] }> }) {
+  const [purgeOpen, setPurgeOpen] = useState(false);
+  return (
+    <>
       <ConfirmDialog
-        open={purgeOriginalsOpen}
-        onClose={() => setPurgeOriginalsOpen(false)}
+        open={purgeOpen}
+        onClose={() => setPurgeOpen(false)}
         title="Delete all kept originals?"
         description="This permanently deletes every soft-kept pre-conversion file (*.lfs_original) from disk. Converted MP4 files stay. This cannot be undone."
         label="Delete all forever"
@@ -650,12 +705,25 @@ export function Cleanup() {
         }}
         success="All kept originals permanently deleted."
       />
+      <ErrorNotice error={resource.error} retry={resource.reload} />
+      {resource.loading && !resource.data && <GallerySkeleton label="Looking through your library folders — this takes a few seconds" />}
+      {resource.data && (
+        <SoftOriginalsPanel items={resource.data.items} onChanged={() => resource.reload()} onPurgeAll={() => setPurgeOpen(true)} />
+      )}
+    </>
+  );
+}
+
+function ConvertedTab({ resource }: { resource: Loaded<{ items: ConvertedItem[] }> }) {
+  const [purgeOpen, setPurgeOpen] = useState(false);
+  return (
+    <>
       <ConfirmDialog
-        open={purgeConvertedOpen}
-        onClose={() => setPurgeConvertedOpen(false)}
-        title="Delete all conversion backups?"
-        description="This deletes generated playback copies and older *.lfs_converted backups. Original videos and current library files stay. Playback copies require manual conversion again; deleted restore backups cannot be recovered."
-        label="Delete all forever"
+        open={purgeOpen}
+        onClose={() => setPurgeOpen(false)}
+        title="Delete generated playback copies?"
+        description="This clears generated playback copies. Older restore backups and library files stay on disk. You can generate a new playback copy when needed."
+        label="Delete playback copies"
         confirmation="DELETE"
         onConfirm={async () => {
           await mutate("/media/converted-backups/purge", {});
@@ -663,189 +731,36 @@ export function Cleanup() {
         }}
         success="All conversion backups permanently deleted."
       />
-      {resource.loading && !data && (
-        <Loading label="Checking your collection" />
-      )}
-      {data && (
-        <>
-          <div className="cleanup-summary">
-            <Button onClick={() => setTab("duplicates")}>
-              <span>Duplicate candidates</span>
-              <strong>{number(data.duplicates)}</strong>
-            </Button>
-            <Link to="/duplicates">
-              <span>Media duplicates</span>
-              <strong>→</strong>
-            </Link>
-            <Link to="/review">
-              <span>Low confidence</span>
-              <strong>{number(data.low_confidence)}</strong>
-            </Link>
-            <Link to="/review">
-              <span>Unreviewed faces</span>
-              <strong>{number(data.unreviewed)}</strong>
-            </Link>
-            <Button onClick={() => setTab("failed")}>
-              <span>Failed files</span>
-              <strong>{number(data.failed)}</strong>
-            </Button>
-            <Button onClick={() => setTab("missing")}>
-              <span>Missing files</span>
-              <strong>{number(data.missing)}</strong>
-            </Button>
-            <Button onClick={() => setTab("deleted")}>
-              <span>Deleted faces</span>
-              <strong>{number(data.deleted_faces)}</strong>
-            </Button>
-            <Button onClick={() => setTab("originals")}>
-              <span>Kept originals</span>
-              <strong>
-                {number(
-                  Array.isArray(data.soft_originals)
-                    ? data.soft_originals.length
-                    : data.soft_originals || 0,
-                )}
-              </strong>
-            </Button>
-            <Button onClick={() => setTab("converted")}>
-              <span>Conversion backups</span>
-              <strong>
-                {number(
-                  Array.isArray(data.converted_backups)
-                    ? data.converted_backups.length
-                    : data.converted_backups || 0,
-                )}
-              </strong>
-            </Button>
-          </div>
-          {data.embedding_errors !== null && (
-            <div
-              className={`health-line ${data.embedding_errors ? "warning" : ""}`}
-            >
-              <Icon
-                name={data.embedding_errors ? "alert" : "check"}
-                size={18}
-              />
-              <span>
-                {data.embedding_errors
-                  ? `${number(data.embedding_errors)} embedding errors found. Rebuild the AI index from Settings after checking your libraries.`
-                  : "Embedding integrity check: no errors reported."}
-              </span>
-              {!!data.embedding_errors && (
-                <Link className="text-link" to="/settings">
-                  Maintenance
-                  <Icon name="arrow" size={14} />
-                </Link>
-              )}
-            </div>
-          )}
-          <div className="tabs" role="group" aria-label="Cleanup category">
-            {(
-              [
-                ["duplicates", "Duplicate people"],
-                ["failed", "Failed files"],
-                ["missing", "Missing files"],
-                ["deleted", "Deleted records"],
-                ["originals", "Kept originals"],
-                ["converted", "Conversion backups"],
-              ] as const
-            ).map(([value, label]) => (
-              <Button
-                key={value}
-                aria-pressed={tab === value}
-                onClick={() => setTab(value)}
-              >
-                {label}
-              </Button>
-            ))}
-          </div>
-          {tab === "duplicates" && (
-            <FaceTools diagnostics={data.duplicate_diagnostics} onChanged={() => resource.reload()} />
-          )}
-          {tab === "duplicates" &&
-            (data.possible_people.length ? (
-              <>
-                <p className="muted small-text">
-                  Pairs are ranked by how alike their best face crops are. Use{" "}
-                  <strong>Skip / not the same</strong> to hide a pair forever
-                  and load fresher suggestions. Merge only when you are sure.
-                  For photo/video file duplicates, open the{" "}
-                  <Link to="/duplicates">Duplicates</Link> tab.
-                </p>
-                <div className="duplicate-grid">
-                  {data.possible_people.map((pair) => (
-                    <DuplicatePair
-                      key={`${pair.a.id}:${pair.b.id}`}
-                      {...pair}
-                      onSkipped={() => resource.reload()}
-                    />
-                  ))}
-                </div>
-              </>
-            ) : (
-              <Empty
-                icon="people"
-                title="Every connection has its own place"
-                description="No strong duplicate suggestions right now. After you skip noisy pairs or run a new scan, better matches can appear here. Photo and video duplicates are in the Duplicates tab."
-              />
-            ))}
-          {tab === "failed" && <IssueMedia items={data.failed_media} />}
-          {tab === "missing" && (
-            <IssueMedia items={data.missing_media} missing />
-          )}
-          {tab === "originals" && (
-            <SoftOriginalsPanel
-              items={Array.isArray(data.soft_originals) ? data.soft_originals : []}
-              onChanged={() => resource.reload()}
-              onPurgeAll={() => setPurgeOriginalsOpen(true)}
-            />
-          )}
-          {tab === "converted" && (
-            <ConvertedBackupsPanel
-              items={Array.isArray(data.converted_backups) ? data.converted_backups : []}
-              onChanged={() => resource.reload()}
-              onPurgeAll={() => setPurgeConvertedOpen(true)}
-            />
-          )}
-          {tab === "deleted" && (
-            <>
-              <div className="collection-filters">
-                <div
-                  className="segmented"
-                  role="group"
-                  aria-label="Deleted record type"
-                >
-                  <Button
-                    aria-pressed={deletedTab === "faces"}
-                    onClick={() => setDeletedTab("faces")}
-                  >
-                    Face records
-                  </Button>
-                  <Button
-                    aria-pressed={deletedTab === "media"}
-                    onClick={() => setDeletedTab("media")}
-                  >
-                    Media records
-                  </Button>
-                </div>
-                <span className="small-text muted">
-                  Original files are never deleted.
-                </span>
-              </div>
-              {deletedTab === "faces" ? (
-                <DeletedFaces />
-              ) : (
-                <MediaCollection
-                  tools={false}
-                  filters={{ deleted: true, excluded: true }}
-                  emptyTitle="No deleted media"
-                  emptyDescription="Soft-deleted media records will appear here for restoration."
-                />
-              )}
-            </>
-          )}
-        </>
+      <ErrorNotice error={resource.error} retry={resource.reload} />
+      {resource.loading && !resource.data && <GallerySkeleton label="Looking for conversion backups" />}
+      {resource.data && (
+        <ConvertedBackupsPanel items={resource.data.items} onChanged={() => resource.reload()} onPurgeAll={() => setPurgeOpen(true)} />
       )}
     </>
+  );
+}
+
+function DeletedTab() {
+  const [deletedTab, setDeletedTab] = useState<"faces" | "media">("faces");
+  return (
+    <div className="cleanup-deleted-stack">
+      <MediaFilterRail label="Deleted record type" selected={deletedTab}
+        choices={[
+          { key: "faces", label: "Face records", icon: "people" },
+          { key: "media", label: "Media records", icon: "photo" },
+        ]}
+        onSelect={key => setDeletedTab(key === "media" ? "media" : "faces")} />
+      {deletedTab === "faces" ? (
+        <DeletedFaces />
+      ) : (
+        <MediaCollection
+          compact
+          tools={false}
+          filters={{ deleted: true, excluded: true }}
+          emptyTitle="No deleted media"
+          emptyDescription="Soft-deleted media records will appear here for restoration."
+        />
+      )}
+    </div>
   );
 }

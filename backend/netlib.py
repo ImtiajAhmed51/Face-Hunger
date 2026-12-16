@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from pathlib import Path, PureWindowsPath
 from typing import Callable, Optional
 
@@ -167,39 +168,86 @@ def classify(path: str, mounts: Optional[list[dict]] = None) -> dict:
 
 
 # -- reachability and retries ---------------------------------------------------------------------
-def run_with_timeout(fn: Callable, timeout: float, default=None):
-    """Run ``fn`` in a helper thread and give up waiting after ``timeout`` (a dead SMB mount can block forever)."""
-    box: dict = {}
+_IO_LIMIT = 8
+_io_slots = threading.BoundedSemaphore(_IO_LIMIT)
+_probe_lock = threading.Lock()
+_active_probes: dict[str, "_IoCall"] = {}
+_probe_backoff: OrderedDict[str, float] = OrderedDict()
 
-    def work():
+
+class _IoCall:
+    def __init__(self, fn: Callable, on_done=None):
+        self.result = None
+        self.error: BaseException | None = None
+        self.done = threading.Event()
+
+        def work():
+            try:
+                self.result = fn()
+            except BaseException as exc:  # noqa: BLE001
+                self.error = exc
+            finally:
+                _io_slots.release()
+                self.done.set()
+                if on_done:
+                    on_done(self)
+
+        self.thread = threading.Thread(target=work, daemon=True, name="fh-io-probe")
+
+    def start(self):
         try:
-            box["value"] = fn()
-        except BaseException as exc:  # noqa: BLE001
-            box["error"] = exc
+            self.thread.start()
+        except RuntimeError:
+            _io_slots.release()
+            raise
 
-    thread = threading.Thread(target=work, daemon=True, name="fh-io-probe")
-    thread.start()
-    thread.join(timeout)
-    if thread.is_alive():
+
+def run_with_timeout(fn: Callable, timeout: float, default=None):
+    """Give stalled IO a deadline and cap helpers even if an OS call never returns."""
+    if not _io_slots.acquire(blocking=False):
+        return default, TimeoutError("All IO helpers are busy")
+    call = _IoCall(fn)
+    call.start()
+    if not call.done.wait(timeout):
         return default, TimeoutError(f"no answer within {timeout:g}s")
-    return box.get("value", default), box.get("error")
+    return (call.result if call.error is None else default), call.error
 
 
 def probe(path: str, timeout: float = 3.0) -> tuple[bool, Optional[str]]:
-    """Is this folder there and listable right now? Returns ``(online, reason)``; never hangs."""
+    """Check a root with one in-flight probe per path and bounded retries."""
+    key = os.path.normpath(path)
+
     def look():
         with os.scandir(path) as entries:
             next(entries, None)
         return True
 
-    ok, error = run_with_timeout(look, timeout, False)
-    if isinstance(error, TimeoutError):
-        # A sleeping share (spun-down disk, idle SMB session) can take several seconds to answer the
-        # first request. One longer second look avoids calling it offline when it is only waking up.
-        ok, error = run_with_timeout(look, max(timeout * 3, 8.0), False)
-    if error is None and ok:
-        return True, None
-    return False, "slow or unreachable" if isinstance(error, TimeoutError) else type(error).__name__ if error else "unreachable"
+    def finished(call):
+        with _probe_lock:
+            _active_probes.pop(key, None)
+            if call.error is None:
+                _probe_backoff.pop(key, None)
+
+    with _probe_lock:
+        call = _active_probes.get(key)
+        if call is None:
+            if _probe_backoff.get(key, 0) > time.monotonic() or not _io_slots.acquire(blocking=False):
+                return False, "slow or unreachable"
+            call = _IoCall(look, finished)
+            call.start()
+            _active_probes[key] = call
+
+    if not call.done.wait(timeout):
+        with _probe_lock:
+            if not call.done.is_set():
+                _probe_backoff[key] = time.monotonic() + 1.0
+                _probe_backoff.move_to_end(key)
+                if len(_probe_backoff) > 128:
+                    _probe_backoff.popitem(last=False)
+        return False, "slow or unreachable"
+    if call.error is not None:
+        return False, type(call.error).__name__
+    return True, None
 
 
 def is_transient(exc: BaseException) -> bool:

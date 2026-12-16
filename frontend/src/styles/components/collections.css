@@ -156,7 +156,6 @@
     box-shadow:
       var(--chrome-shadow),
       0 20px 44px -18px color-mix(in srgb, var(--teal) 30%, transparent);
-    transform: translateY(-3px);
   }
   .stat-card:hover > div > svg {
     transform: scale(1.12) rotate(-4deg);
@@ -341,7 +340,6 @@
   .home-search-link:hover {
     border-color: color-mix(in srgb, var(--teal) 50%, var(--line));
     background: var(--hover);
-    transform: translateY(-1px);
     box-shadow:
       var(--inset),
       0 8px 22px -10px color-mix(in srgb, var(--teal) 30%, transparent);
@@ -392,7 +390,7 @@
   .person-mini:hover .thumbnail {
     outline: 2px solid var(--teal);
     outline-offset: 3px;
-    transform: translateY(-3px) scale(1.03);
+    transform: scale(1.03);
     box-shadow:
       0 0 0 1px var(--line),
       0 12px 28px -10px color-mix(in srgb, var(--teal) 40%, transparent);
@@ -564,6 +562,18 @@
     flex-direction: column;
     gap: 10px;
   }
+  .toast-stack[popover] {
+    inset: auto 24px 24px auto;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    overflow: visible;
+  }
+  .toast-stack[popover]:not(:popover-open) {
+    display: none;
+  }
   .toast {
     display: flex;
     align-items: center;
@@ -718,7 +728,6 @@
     box-shadow:
       var(--inset),
       0 12px 30px -12px color-mix(in srgb, var(--teal) 30%, transparent);
-    transform: translateY(-2px);
   }
   .cluster-card-head {
     display: flex;
@@ -818,102 +827,6 @@
     gap: 24px 16px;
   }
 
-  /* Container for the Justified Layout */
-  .media-mosaic {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 2px;
-    margin: 0;
-    padding: 0;
-  }
-
-  .media-mosaic .media-card {
-    margin: 0;
-    position: relative;
-    height: 200px;
-    border-radius: var(--radius-md);
-    overflow: hidden;
-  }
-
-  .media-mosaic::after {
-    content: "";
-    flex-grow: 999999999;
-    min-width: 200px;
-    height: 0;
-  }
-  .media-mosaic .media-image,
-  .media-mosaic .image-button {
-    width: 100%;
-    height: 100%;
-    display: block;
-    position: relative;
-  }
-
-  .media-mosaic .media-image img,
-  .media-mosaic .media-image video,
-  .media-mosaic .video-hover-preview,
-  .media-mosaic .video-hover-player {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-  .media-mosaic .media-image {
-    position: relative;
-    overflow: hidden;
-  }
-
-  .mosaic-hover-caption {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    width: 100%;
-    background: linear-gradient(
-      to top,
-      rgba(0, 0, 0, 0.85) 0%,
-      rgba(0, 0, 0, 0.4) 70%,
-      transparent 100%
-    );
-    color: #ffffff;
-    padding: 30px 12px 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    box-sizing: border-box;
-    opacity: 0;
-    transform: translateY(10px);
-    transition:
-      opacity 260ms var(--ease-soft),
-      transform 300ms var(--ease-spring);
-    pointer-events: none;
-    z-index: 10;
-  }
-
-  .media-mosaic .media-card:hover .mosaic-hover-caption {
-    opacity: 1;
-    transform: translateY(0);
-  }
-
-  .mosaic-hover-caption strong,
-  .mosaic-hover-caption .media-meta-line,
-  .mosaic-hover-caption p {
-    margin: 0;
-    font-size: var(--text-xs);
-    line-height: 1.2;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    color: inherit;
-  }
-
-  .mosaic-hover-caption .media-meta-line {
-    color: #e0e0e0;
-  }
-
-  .mosaic-hover-caption p {
-    color: #a0c4ff;
-  }
-
   .media-card,
   .face-tile {
     min-width: 0;
@@ -980,7 +893,7 @@
   .select-check input {
     accent-color: #0668d9;
   }
-  .select-check:has(input:focus-visible) {
+  .select-check:has(input:focus-visible:not(:where([data-pointer-focus] *))) {
     outline: 3px solid #0668d9;
     outline-offset: 3px;
   }

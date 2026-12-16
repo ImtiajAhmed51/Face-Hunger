@@ -1,0 +1,25 @@
+{
+  "name": "Face Hunger",
+  "short_name": "Face Hunger",
+  "description": "Private, on-device photo and video face search & memories.",
+  "start_url": "/#/photos",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#111e36",
+  "theme_color": "#111e36",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

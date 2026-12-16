@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from ..deps import config, db
 from ..netlib import is_protected
+from ..scanner import VIDEO
 
 
 def _resolve_soft_original(media_id: int, original_path: str | None = None) -> tuple[dict, Path]:
@@ -17,28 +18,22 @@ def _resolve_soft_original(media_id: int, original_path: str | None = None) -> t
     row = db.one("SELECT * FROM media WHERE id=?", (media_id,))
     if not row:
         raise HTTPException(404, "Media not found")
-    path: Path | None = None
-    if original_path:
-        cand = Path(original_path)
-        if cand.is_file() and cand.name.endswith(".lfs_original"):
-            path = cand
-    if path is None and row.get("original_path"):
-        cand = Path(row["original_path"])
-        if cand.is_file():
-            path = cand
-    if path is None or not path.is_file():
-        cur = Path(row["path"]) if row.get("path") else None
-        if cur is not None and cur.parent.is_dir():
-            stem = cur.stem
-            for cand in cur.parent.iterdir():
-                if cand.name.endswith(".lfs_original") and (
-                    cand.name.startswith(stem + ".") or cand.name.startswith(stem)
-                ):
-                    if cand.is_file():
-                        path = cand
-                        break
-    if path is None or not path.is_file():
-        raise HTTPException(404, "Soft-kept original not found on disk")
+    recorded = row.get("original_path")
+    if not recorded or (original_path and original_path != recorded):
+        raise HTTPException(404, "No recorded pre-conversion original for this video")
+    if not row.get("path") or row["kind"] != "video":
+        raise HTTPException(404, "No recorded pre-conversion original for this video")
+    path = Path(recorded)
+    current = Path(row["path"])
+    restored = _restored_path_from_soft(path)
+    try:
+        canonical = path.resolve(strict=True)
+        if (canonical != path or path.parent != current.parent or restored.suffix.lower() not in VIDEO
+                or not any(path.is_relative_to(root) for root in config.roots)
+                or is_protected(path) or not path.is_file()):
+            raise HTTPException(409, "The recorded original is outside its expected library location")
+    except OSError as exc:
+        raise HTTPException(404, "The recorded original is unavailable") from exc
     return row, path
 
 
@@ -66,8 +61,9 @@ def _list_soft_originals() -> list[dict]:
            FROM media WHERE original_path IS NOT NULL AND deleted_at IS NULL"""
     )
     for row in rows:
-        op = Path(row["original_path"]) if row.get("original_path") else None
-        if op is None or is_protected(op) or not op.is_file():
+        try:
+            _, op = _resolve_soft_original(row["id"])
+        except HTTPException:
             continue
         key = str(op.resolve())
         if key in seen:
@@ -87,50 +83,6 @@ def _list_soft_originals() -> list[dict]:
             "size": size,
             "kind": row.get("kind") or "video",
         })
-
-    # Also discover disk orphans not linked in DB (heuristic from converted paths)
-    checked: dict[str, bool] = {}
-    for row in db.all(
-        "SELECT id, name, path, kind FROM media WHERE kind='video' AND deleted_at IS NULL AND path IS NOT NULL"
-    ):
-        try:
-            cur = Path(row["path"])
-            if is_protected(cur):
-                continue  # read-only network library: nothing is ever converted there
-            if str(cur.parent) in checked:
-                if not checked[str(cur.parent)]:
-                    continue
-            else:
-                checked[str(cur.parent)] = cur.parent.is_dir()
-                if not checked[str(cur.parent)]:
-                    continue
-            stem = cur.stem
-            for cand in cur.parent.iterdir():
-                if not cand.name.endswith(".lfs_original"):
-                    continue
-                if not (cand.name.startswith(stem + ".") or cand.name.startswith(stem)):
-                    continue
-                if not cand.is_file():
-                    continue
-                key = str(cand.resolve())
-                if key in seen:
-                    continue
-                seen.add(key)
-                try:
-                    size = int(cand.stat().st_size)
-                except OSError:
-                    size = 0
-                items.append({
-                    "media_id": row["id"],
-                    "media_name": row.get("name"),
-                    "converted_path": row.get("path"),
-                    "original_path": str(cand),
-                    "original_name": cand.name,
-                    "size": size,
-                    "kind": row.get("kind") or "video",
-                })
-        except OSError:
-            continue
 
     items.sort(key=lambda x: -int(x.get("size") or 0))
     return items
@@ -164,39 +116,22 @@ def _list_converted_backups() -> list[dict]:
             for cand in parent.iterdir():
                 if not cand.is_file():
                     continue
-                if ".lfs_converted" not in cand.name:
+                match = re.fullmatch(r"(.+)\.lfs_converted(?:\.[1-9][0-9]*)?", cand.name)
+                if not match or Path(match[1]).suffix.lower() not in VIDEO or cand.is_symlink():
                     continue
                 key = str(cand.resolve())
                 if key in seen:
                     continue
                 seen.add(key)
-                try:
-                    size = int(cand.stat().st_size)
-                except OSError:
-                    size = 0
-                # Best-effort link to a media row in the same folder
-                media_id = None
-                media_name = None
-                stem = cand.name.split(".lfs_converted")[0]
-                for row in db.all(
-                    "SELECT id, name, path FROM media WHERE deleted_at IS NULL AND path IS NOT NULL"
-                ):
-                    try:
-                        rp = Path(row["path"])
-                        if rp.parent.resolve() != parent.resolve():
-                            continue
-                        if rp.name == stem or rp.stem == Path(stem).stem or stem.startswith(rp.stem):
-                            media_id = row["id"]
-                            media_name = row.get("name")
-                            break
-                    except OSError:
-                        continue
+                size = int(cand.stat().st_size)
+                # The suffix identifies potential backups but does not prove provenance.
                 items.append({
                     "path": str(cand),
                     "name": cand.name,
                     "size": size,
-                    "media_id": media_id,
-                    "media_name": media_name,
+                    "media_id": None,
+                    "media_name": None,
+                    "kind": "unverified_backup",
                 })
         except OSError:
             continue

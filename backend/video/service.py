@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from typing import Callable, Optional
@@ -55,12 +56,14 @@ class VideoService:
 
     # -- analysis job -------------------------------------------------------------
     def pending(self, limit: int = 1_000_000) -> list[dict]:
-        return self.s.db.all(
-            """SELECT m.id, m.path, m.duration FROM media m LEFT JOIN video_analysis a ON a.media_id = m.id
+        offline = getattr(getattr(self.s, "libraries", None), "offline_ids", set()) or set()
+        rows = self.s.db.all(
+            """SELECT m.id, m.path, m.duration, m.library_id FROM media m LEFT JOIN video_analysis a ON a.media_id = m.id
                WHERE m.kind='video' AND m.deleted_at IS NULL AND m.missing=0 AND m.status IN ('indexed','stale')
                  AND (a.media_id IS NULL OR a.version < ? OR (a.model_key IS NULL AND ? IS NOT NULL))
                ORDER BY m.id DESC LIMIT ?""",
             (ANALYSIS_VERSION, self._encoder_key(), limit))
+        return [r for r in rows if r.get("library_id") not in offline]
 
     def _encoder_key(self) -> Optional[str]:
         encoder = self.image_encoder()
@@ -87,27 +90,35 @@ class VideoService:
         db = self.s.db
         folder = self.s.config.data_dir / "keyframes"
         folder.mkdir(parents=True, exist_ok=True)
-        old = [r["id"] for r in db.all("SELECT id FROM video_keyframes WHERE media_id=?", (row["id"],))]
         stored = self._file(encoder.spec).append_many(vectors) if vectors is not None else []
-        with db.connect() as conn:
-            conn.execute("DELETE FROM video_keyframes WHERE media_id=?", (row["id"],))
-            ids = []
+        with tempfile.TemporaryDirectory(dir=folder) as scratch:
+            staged = []
             for i, frame in enumerate(frames):
-                kid = conn.execute("INSERT INTO video_keyframes(media_id, t) VALUES (?, ?)", (row["id"], frame.t)).lastrowid
-                ids.append(kid)
-                if stored:
-                    offset, sha = stored[i]
-                    conn.execute("INSERT INTO keyframe_vectors(keyframe_id, model_key, offset, sha) VALUES (?,?,?,?)",
-                                 (kid, encoder.spec.key, offset, sha))
-            conn.execute("INSERT OR REPLACE INTO video_analysis(media_id, version, keyframes, model_key, error, analyzed_at) "
-                         "VALUES (?,?,?,?,NULL,CURRENT_TIMESTAMP)",
-                         (row["id"], ANALYSIS_VERSION, len(frames), encoder.spec.key if stored else None))
-        for kid, frame in zip(ids, frames):
-            tmp = folder / f".{kid}.tmp"
-            tmp.write_bytes(frame.jpeg)
-            os.replace(tmp, folder / f"{kid}.jpg")
-        for kid in old:
-            (folder / f"{kid}.jpg").unlink(missing_ok=True)
+                tmp = Path(scratch) / str(i)
+                tmp.write_bytes(frame.jpeg)
+                staged.append(tmp)
+            with db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                old = conn.execute("SELECT id FROM video_keyframes WHERE media_id=?", (row["id"],)).fetchall()
+                # Allocate new IDs while previous rows still exist. SQLite can reuse deleted rowids.
+                for i, frame in enumerate(frames):
+                    kid = conn.execute("INSERT INTO video_keyframes(media_id, t) VALUES (?, ?)",
+                                       (row["id"], frame.t)).lastrowid
+                    os.replace(staged[i], self.keyframe_path(kid))
+                    if stored:
+                        offset, sha = stored[i]
+                        conn.execute("INSERT INTO keyframe_vectors(keyframe_id, model_key, offset, sha) VALUES (?,?,?,?)",
+                                     (kid, encoder.spec.key, offset, sha))
+                conn.executemany("DELETE FROM video_keyframes WHERE id=?", old)
+                conn.execute("INSERT OR REPLACE INTO video_analysis(media_id, version, keyframes, model_key, error, analyzed_at) "
+                             "VALUES (?,?,?,?,NULL,CURRENT_TIMESTAMP)",
+                             (row["id"], ANALYSIS_VERSION, len(frames), encoder.spec.key if encoder else None))
+        if old:
+            with db.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                for (kid,) in old:
+                    if not conn.execute("SELECT 1 FROM video_keyframes WHERE id=?", (kid,)).fetchone():
+                        self.keyframe_path(kid).unlink(missing_ok=True)
         with self._lock:
             self._matrix.clear()
         return {"keyframes": len(frames), "embedded": len(stored)}
@@ -119,11 +130,20 @@ class VideoService:
 
     def run(self, checkpoint, progress, should_yield=lambda: False) -> dict:
         rows = self.pending()
-        done = failed = 0
+        done = failed = skipped_offline = 0
         for index, row in enumerate(rows):
             checkpoint()
             if should_yield():
                 return {"yielded": True, "processed": done + failed, "total": len(rows)}
+            # Skip silently when an external drive or volume is unmounted so we don't spam ffmpeg
+            # errors or permanently mark the video failed; it will analyze automatically once mounted.
+            try:
+                if not Path(row["path"]).is_file():
+                    skipped_offline += 1
+                    continue
+            except OSError:
+                skipped_offline += 1
+                continue
             duration = float(row.get("duration") or 0)
 
             def report(t, row=row, index=index, duration=duration):

@@ -100,11 +100,20 @@ class PackageService:
 
     # ------------------------------------------------------------------ export
     # ------------------------------------------------------------------ import
+    def inspect(self, source: Path, passphrase: str) -> None:
+        """Authenticate the header before enqueueing. The worker verifies all data before merging."""
+        try:
+            with source.open("rb") as raw:
+                fhpack.DecryptedReader(raw, passphrase)
+        except OSError as exc:
+            raise fhpack.PackageError("Could not open the selected package") from exc
+
     def _extract(self, source: Path, passphrase: str, staging: Path, checkpoint: Callable[[], None]) -> dict:
         """Decrypt + verify the entire package into ``staging``. Nothing else is touched."""
         limit = source.stat().st_size + (16 << 20)  # payload is never larger than the (uncompressed) package
         written = members = 0
         manifest = None
+        seen = set()
         with source.open("rb") as raw:
             reader = fhpack.DecryptedReader(raw, passphrase)
             with tarfile.open(fileobj=reader, mode="r|") as tar:
@@ -113,6 +122,9 @@ class PackageService:
                     members += 1
                     if not member.isfile() or not MEMBER.match(member.name) or ".." in member.name.split("/"):
                         raise fhpack.IntegrityError(f"The package contains an unexpected entry: {member.name[:80]!r}")
+                    if member.name in seen:
+                        raise fhpack.IntegrityError("The package contains duplicate entries")
+                    seen.add(member.name)
                     written += member.size
                     if written > limit or members > 5_000_000:
                         raise fhpack.IntegrityError("The package is larger than it declares")
@@ -122,9 +134,12 @@ class PackageService:
                     with target.open("wb") as out:
                         shutil.copyfileobj(src, out, 1 << 20)
                     if member.name == "manifest.json":
-                        manifest = json.loads(target.read_text())
+                        try:
+                            manifest = json.loads(target.read_text())
+                        except (ValueError, UnicodeError) as exc:
+                            raise fhpack.IntegrityError("Invalid package manifest") from exc
             reader.verify_to_end()
-        if not manifest or manifest.get("format") != FORMAT or manifest.get("version") != 1:
+        if not isinstance(manifest, dict) or manifest.get("format") != FORMAT or manifest.get("version") != 1:
             raise fhpack.PackageError("Not a Face Hunger package (or a newer version)")
         return manifest
 
@@ -155,7 +170,14 @@ class PackageService:
     def _merge(self, staging: Path, manifest: dict, conflict: str, checkpoint) -> dict:
         s, db = self.s, self.db
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        dest = Path(s.config.data_dir) / "imported" / f"{manifest.get('created_at', stamp)}-{stamp}"
+        imports = Path(s.config.data_dir) / "imported"
+        media_records = staging / "records" / "media.jsonl"
+        for rec in self._lines(media_records):
+            checkpoint()
+            name = rec.get("name") if isinstance(rec, dict) else None
+            if (not isinstance(name, str) or not name or name in {".", ".."} or "/" in name
+                    or "\\" in name or "\x00" in name or type(rec.get("id")) is not int):
+                raise fhpack.IntegrityError("A package media record has an invalid name or identifier")
         report = {"media_new": 0, "media_matched": 0, "people_new": 0, "people_matched": 0, "faces": 0, "albums": 0,
                   "edits": 0, "vectors": 0, "files": 0, "conflicts": [], "policy": conflict}
         media_map: dict[int, int] = {}
@@ -165,17 +187,19 @@ class PackageService:
         with db.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             library_id = None
+            dest = None
 
             def library() -> int:
-                nonlocal library_id
+                nonlocal library_id, dest
                 if library_id is None:
-                    dest.mkdir(parents=True, exist_ok=True)
+                    imports.mkdir(parents=True, exist_ok=True)
+                    dest = Path(tempfile.mkdtemp(prefix=f"{stamp}-", dir=imports))
                     library_id = conn.execute("INSERT INTO libraries(path, name) VALUES (?, ?)",
                                               (str(dest), f"Imported {stamp[:8]}")).lastrowid
                 return library_id
 
             # -- media: the same content hash is the same item --
-            for rec in self._lines(staging / "records" / "media.jsonl"):
+            for rec in self._lines(media_records):
                 checkpoint()
                 existing = None
                 if rec.get("content_hash"):
@@ -191,13 +215,14 @@ class PackageService:
                     media_map[rec["id"]] = existing["id"]
                     report["media_matched"] += 1
                     continue
+                lid = library()
+                assert dest is not None
                 packed = staging / "media" / str(rec["id"]) / rec["name"]
                 target = dest / rec["name"]
                 counter = 1
                 while target.exists() or conn.execute("SELECT 1 FROM media WHERE path=?", (str(target),)).fetchone():
                     target = dest / f"{Path(rec['name']).stem}-{counter}{Path(rec['name']).suffix}"
                     counter += 1
-                lid = library()
                 present = packed.is_file()
                 if present:
                     shutil.move(str(packed), str(target))

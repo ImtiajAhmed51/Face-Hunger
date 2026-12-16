@@ -40,7 +40,6 @@ class LibraryManager:
     def __init__(self, services, *, mounts=read_mounts, probe_fn=probe, interval: float = 30.0):
         self.s = services
         self.mounts, self.probe, self.interval = mounts, probe_fn, interval
-        self._held_for_battery: Optional[int] = None
         self.offline_ids: set[int] = set()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -147,23 +146,21 @@ class LibraryManager:
         job_id = worker._job_id
         job = self.db.one("SELECT library_id FROM jobs WHERE id=?", (job_id,)) if worker.busy and job_id else None
         if job and job["library_id"] == library_id:
-            worker.control(job_id, action)
+            worker.control(job_id, action, pause_phase="paused_in_library")
 
     def _battery_guard(self) -> None:
         """Hold a running scan while the Mac is on battery, and continue it once it is plugged back in."""
         worker = self.s.worker
         job_id = worker._job_id
-        job = self.db.one("SELECT library_id, status FROM jobs WHERE id=?", (job_id,)) if worker.busy and job_id else None
+        job = self.db.one("SELECT library_id, status, phase FROM jobs WHERE id=?", (job_id,)) if worker.busy and job_id else None
         row = self.db.one("SELECT * FROM libraries WHERE id=?", (job["library_id"],)) if job and job["library_id"] else None
-        if not row or not self.options(row).get("pause_on_battery"):
+        if not row:
             return
-        battery = on_battery()
+        battery = self.options(row).get("pause_on_battery") and on_battery()
         if battery and job["status"] == "running":
-            worker.control(job_id, "pause")
-            self._held_for_battery = job_id
-        elif not battery and self._held_for_battery == job_id and not row.get("paused"):
-            worker.control(job_id, "resume")
-            self._held_for_battery = None
+            worker.control(job_id, "pause", pause_phase="waiting_for_power", expected_status="running")
+        elif not battery and job["status"] == "paused" and job["phase"] == "waiting_for_power" and not row.get("paused"):
+            worker.control(job_id, "resume", expected_phase="waiting_for_power")
 
     # -- online / offline -----------------------------------------------------------------
     def check(self, row: dict) -> bool:
@@ -201,6 +198,18 @@ class LibraryManager:
                         return True
         return False
 
+    def refresh_status(self) -> dict:
+        """Probe all registered libraries and return fresh online/offline status without starting scans."""
+        online_ids: list[int] = []
+        offline_ids: list[int] = []
+        for row in self.db.all("SELECT * FROM libraries ORDER BY id"):
+            online = self.check(row)
+            if not online and self.follow_share(row):
+                row = self.db.one("SELECT * FROM libraries WHERE id=?", (row["id"],))
+                online = self.check(row)
+            (online_ids if online else offline_ids).append(row["id"])
+        return {"items": self.list(), "online": online_ids, "offline": offline_ids}
+
     def tick(self, *, now: Optional[datetime] = None) -> dict:
         """One pass of the monitor: update online/offline, follow remounts, start due scans."""
         now = now or datetime.now()
@@ -218,6 +227,9 @@ class LibraryManager:
                 continue
             options = self.options(row)
             due = was_offline  # just came back: catch up now
+            last_job = self.db.one("SELECT status FROM jobs WHERE kind='index' AND library_id=? ORDER BY id DESC LIMIT 1", (row["id"],))
+            if last_job and last_job["status"] == "interrupted":
+                due = True  # the app closed mid-scan: carry on (already indexed files are skipped quickly)
             if row.get("root_kind") == "network":
                 last = row.get("last_scan_at")
                 try:
@@ -306,7 +318,9 @@ class LibraryManager:
                     updates.append((join_root(str(root), rel_path), media_id))
                 conn.executemany("UPDATE OR IGNORE media SET path=? WHERE id=?", updates)
                 last = batch[-1][0]
-            conn.execute("UPDATE libraries SET path=?, status='online', status_reason=NULL, status_changed_at=CURRENT_TIMESTAMP WHERE id=?",
+            # The new place may be a different kind of drive: forget the old share before identifying the new one.
+            conn.execute("UPDATE libraries SET path=?, status='online', status_reason=NULL, status_changed_at=CURRENT_TIMESTAMP, "
+                         "share_protocol=NULL, share_server=NULL, share_name=NULL, share_subpath=NULL WHERE id=?",
                          (str(root), library_id))
             conn.execute("DELETE FROM library_dirs WHERE library_id=?", (library_id,))
         self.offline_ids.discard(library_id)

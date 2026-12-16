@@ -6,7 +6,7 @@ import { useAction, useApp } from "../context";
 import { useResource } from "../hooks";
 import { useT } from "../i18n";
 import { Icon } from "./Icon";
-import { Dialog, ErrorNotice } from "./ui";
+import { Dialog, ErrorNotice, GallerySkeleton } from "./ui";
 
 interface Album { id: number; name: string; item_count: number }
 
@@ -23,7 +23,7 @@ export function OrganizeActions({ ids, onDone }: { ids: number[]; onDone?: () =>
         pushUndo(t("library.favorited", { count: r.changed }), undoAudit(r.audit_id));
         onDone?.();
       })}>
-        <Icon name="spark" size={16} />{t("library.favorite")}
+        <Icon name="star" size={16} />{t("library.favorite")}
       </Button>
       <Button className="button small" disabled={action.busy || !ids.length} onClick={() => setOpen(true)}>
         <Icon name="plus" size={16} />{t("library.addToAlbum")}
@@ -49,7 +49,7 @@ export function AddToAlbumDialog({ ids, onClose, onDone }: { ids: number[]; onCl
     onDone();
   });
   return (
-    <Dialog open onClose={onClose} title={t("library.addToAlbum")} busy={action.busy}>
+    <Dialog open className="search-person-dialog" onClose={onClose} title={t("library.addToAlbum")} busy={action.busy}>
       <div className="dialog-body">
         <form className="inline-actions" onSubmit={(e) => {
           e.preventDefault();
@@ -63,15 +63,23 @@ export function AddToAlbumDialog({ ids, onClose, onDone }: { ids: number[]; onCl
           <label className="field wide-field">{t("library.newAlbum")}
             <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder={t("library.albumName")} />
           </label>
-          <Button className="button primary" disabled={!name.trim() || action.busy}>{t("library.create")}</Button>
+          <Button type="submit" className="button primary" disabled={!name.trim() || action.busy}>
+            {action.busy ? "Creating…" : t("library.create")}
+          </Button>
         </form>
+        <ErrorNotice error={albums.error} retry={albums.reload} />
+        {albums.loading && <GallerySkeleton />}
+        {albums.data && !albums.data.items.length && <p className="muted small-text">{t("library.emptyAlbums")}</p>}
         <ul className="event-pick" aria-label={t("library.albums")}>
           {(albums.data?.items ?? []).map((a) => (
-            <li key={a.id}><Button className="button ghost" onClick={() => add(a.id, a.name)}>{a.name}
+            <li key={a.id}><Button type="button" className="button ghost" disabled={action.busy} onClick={() => add(a.id, a.name)}>{a.name}
               <span className="muted small-text"> · {a.item_count}</span></Button></li>
           ))}
         </ul>
         <ErrorNotice error={action.error} />
+      </div>
+      <div className="dialog-footer">
+        <Button type="button" className="button" disabled={action.busy} onClick={onClose}>{t("common.cancel")}</Button>
       </div>
     </Dialog>
   );

@@ -3,9 +3,10 @@ import { useEffect } from "react";
 // Real Liquid Glass refraction for the floating bars that content scrolls beneath. Each bar gets a
 // displacement map sized to it, which bends the backdrop along the rim like the edge of a lens.
 // Only Chromium can use an SVG filter in backdrop-filter; other browsers keep the plain blur.
-const TARGETS = [".topbar-search", ".topline .inline-actions", ".mobile-header", ".bottom-nav"];
-const RIM = 14; // px of the edge that bends
-const STRENGTH = 26; // px the backdrop moves at the very edge
+// Persistent chrome only. Virtualized media cells never need a lens.
+const TARGETS = ".shell-bar, .shell-sidebar, .gallery-topbar, .sidebar, .topline, .bottom-nav-tabs, .bottom-nav-search, .selection-bar";
+const RIM = 8;
+const STRENGTH = 9;
 const NS = "http://www.w3.org/2000/svg";
 
 function displacementMap(width: number, height: number, radius: number) {
@@ -23,8 +24,7 @@ function displacementMap(width: number, height: number, radius: number) {
       // Signed distance to the rounded rectangle, and the direction of its nearest edge.
       const qx = Math.abs(px - width / 2) - (width / 2 - r), qy = Math.abs(py - height / 2) - (height / 2 - r);
       const ax = Math.max(qx, 0), ay = Math.max(qy, 0), corner = Math.hypot(ax, ay);
-      const inside = r - corner - Math.max(Math.min(Math.max(qx, qy), 0), 0) + Math.min(Math.max(qx, qy), 0) * (corner > 0 ? 0 : 1);
-      const depth = Math.max(0, inside);
+      const depth = Math.max(0, r - corner - Math.min(Math.max(qx, qy), 0));
       let nx = 0, ny = 0;
       if (corner > 0) { nx = ax / corner; ny = ay / corner; } else if (qx > qy) nx = 1; else ny = 1;
       nx *= Math.sign(px - width / 2); ny *= Math.sign(py - height / 2);
@@ -41,10 +41,42 @@ function displacementMap(width: number, height: number, radius: number) {
   return canvas.toDataURL("image/png");
 }
 
-export function LiquidGlass() {
+export function LiquidGlass({ home }: { home: boolean }) {
   useEffect(() => {
-    const quiet = window.matchMedia("(prefers-reduced-transparency: reduce), (forced-colors: active)");
-    if (!/Chrome\//.test(navigator.userAgent) || quiet.matches) return;
+    const enabled = matchMedia("(hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) and (prefers-reduced-transparency: no-preference) and (forced-colors: none) and (prefers-contrast: no-preference)");
+    const bars = document.querySelectorAll<HTMLElement>(TARGETS);
+    let frame = 0;
+    const move = (event: PointerEvent) => {
+      if (!enabled.matches) return;
+      const bar = event.currentTarget as HTMLElement;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const bounds = bar.getBoundingClientRect();
+        bar.style.setProperty("--light-x", event.clientX - bounds.left + "px");
+      });
+    };
+    const clear = (event: PointerEvent) => {
+      cancelAnimationFrame(frame);
+      (event.currentTarget as HTMLElement).style.removeProperty("--light-x");
+    };
+    bars.forEach(bar => {
+      bar.addEventListener("pointermove", move, { passive: true });
+      bar.addEventListener("pointerleave", clear);
+    });
+    return () => {
+      cancelAnimationFrame(frame);
+      bars.forEach(bar => {
+        bar.removeEventListener("pointermove", move);
+        bar.removeEventListener("pointerleave", clear);
+        bar.style.removeProperty("--light-x");
+      });
+    };
+  }, [home]);
+  useEffect(() => {
+    const quiet = window.matchMedia("(prefers-reduced-transparency: reduce), (forced-colors: active), (prefers-contrast: more)");
+    if (!/Chrome\//.test(navigator.userAgent)) return;
+    const bars = Array.from(document.querySelectorAll<HTMLElement>("[data-glass-lens]"));
+    if (!bars.length) return;
     const svg = document.createElementNS(NS, "svg");
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("width", "0"); svg.setAttribute("height", "0");
@@ -58,7 +90,11 @@ export function LiquidGlass() {
       sizes.set(element, key);
       const id = `liquid-glass-${index}`;
       svg.querySelector(`#${id}`)?.remove();
-      if (!width || !height) return;
+      if (!width || !height) {
+        element.classList.remove("has-lens");
+        element.style.removeProperty("--glass-lens");
+        return;
+      }
       const href = displacementMap(width, height, parseFloat(getComputedStyle(element).borderTopLeftRadius) || 0);
       if (!href) return;
       const filter = document.createElementNS(NS, "filter");
@@ -81,15 +117,28 @@ export function LiquidGlass() {
       element.style.setProperty("--glass-lens", `url(#${id})`);
       element.classList.add("has-lens");
     };
-    const elements = TARGETS.flatMap((selector) => [...document.querySelectorAll<HTMLElement>(selector)]);
-    const observer = new ResizeObserver(() => elements.forEach(apply));
-    elements.forEach((element) => observer.observe(element));
-    elements.forEach(apply);
+    const update = () => {
+      bars.forEach((bar, index) => {
+        if (quiet.matches) {
+          bar.classList.remove("has-lens");
+          bar.style.removeProperty("--glass-lens");
+          svg.querySelector(`#liquid-glass-${index}`)?.remove();
+          sizes.delete(bar);
+        } else {
+          apply(bar, index);
+        }
+      });
+    };
+    const observer = new ResizeObserver(update);
+    bars.forEach(bar => observer.observe(bar));
+    quiet.addEventListener("change", update);
+    update();
     return () => {
+      quiet.removeEventListener("change", update);
       observer.disconnect();
       svg.remove();
-      elements.forEach((element) => { element.classList.remove("has-lens"); element.style.removeProperty("--glass-lens"); });
+      bars.forEach((element) => { element.classList.remove("has-lens"); element.style.removeProperty("--glass-lens"); });
     };
-  }, []);
+  }, [home]);
   return null;
 }
