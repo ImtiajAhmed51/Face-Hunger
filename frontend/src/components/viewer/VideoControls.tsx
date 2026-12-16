@@ -1,11 +1,71 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type PointerEvent,
+  type RefObject,
+} from "react";
+import {
+  exitPipOnElement,
+  getParkedPip,
+  isVideoInPip,
+  type WebkitVideo,
+} from "../../lib/pipSession";
 import { timeLabel } from "../../api";
 import { Icon } from "../Icon";
 
+export type { WebkitVideo };
+
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+const VOLUME_STORAGE_KEY = "fh_video_volume";
+const MUTED_STORAGE_KEY = "fh_video_muted";
+
+export interface VideoControlsHandle {
+  togglePlay: () => void;
+  skipBy: (delta: number) => void;
+  toggleMute: () => void;
+  adjustVolume: (delta: number) => void;
+  closeSpeedMenu: () => boolean;
+  exitPipIfActive: () => void;
+}
 
 function clamp(value: number, min: number, max: number) {
   return Math.min(max, Math.max(min, value));
+}
+
+function readSavedVolume(): number {
+  try {
+    const raw = sessionStorage.getItem(VOLUME_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) return clamp(parsed, 0, 1);
+    }
+  } catch {
+    // Ignore storage access errors in private browsing.
+  }
+  return 1;
+}
+
+function readSavedMuted(): boolean {
+  try {
+    return sessionStorage.getItem(MUTED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveVolumePref(volume: number, muted: boolean) {
+  try {
+    sessionStorage.setItem(VOLUME_STORAGE_KEY, clamp(volume, 0, 1).toFixed(2));
+    sessionStorage.setItem(MUTED_STORAGE_KEY, muted ? "1" : "0");
+  } catch {
+    // Ignore storage quota or sandbox errors.
+  }
 }
 
 function bufferedEndFor(player: HTMLVideoElement, currentTime: number): number {
@@ -18,93 +78,217 @@ function bufferedEndFor(player: HTMLVideoElement, currentTime: number): number {
   return buffered.length > 0 ? buffered.end(buffered.length - 1) : 0;
 }
 
-export function VideoControls({
-  videoRef,
-  mediaId,
-  durationHint,
-  visible,
-  waitingForFrame,
-  onWake,
-  onHoverChange,
-  onToggleFullscreen,
-}: {
+export const VideoControls = forwardRef<VideoControlsHandle, {
   videoRef: RefObject<HTMLVideoElement | null>;
+  videoKey?: number;
   mediaId: number;
+  mediaName: string;
   durationHint: number | null;
   visible: boolean;
   waitingForFrame: boolean;
+  isFullscreen: boolean;
+  hasPrev: boolean;
+  hasNext: boolean;
+  onStep: (delta: -1 | 1) => void;
   onWake: () => void;
   onHoverChange: (over: boolean) => void;
   onToggleFullscreen: () => void;
-}) {
+  onPipChange?: (active: boolean) => void;
+  onPipEntered?: () => void;
+  onSpeedMenuChange?: (open: boolean) => void;
+}>(function VideoControls(
+  {
+    videoRef,
+    videoKey = 0,
+    mediaId,
+    mediaName,
+    durationHint,
+    visible,
+    waitingForFrame,
+    isFullscreen,
+    hasPrev,
+    hasNext,
+    onStep,
+    onWake,
+    onHoverChange,
+    onToggleFullscreen,
+    onPipChange,
+    onPipEntered,
+    onSpeedMenuChange,
+  },
+  ref,
+) {
   const [playing, setPlaying] = useState(false);
+  const [ended, setEnded] = useState(false);
   const [buffering, setBuffering] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState<number>(durationHint && Number.isFinite(durationHint) ? durationHint : 0);
   const [bufferedEnd, setBufferedEnd] = useState(0);
-  const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(() => readSavedMuted());
+  const [volume, setVolume] = useState(() => readSavedVolume());
   const [speed, setSpeed] = useState(1);
-  const [isFullscreen, setIsFullscreen] = useState(() => Boolean(document.fullscreenElement));
+  const [speedOpen, setSpeedOpen] = useState(false);
   const [isPip, setIsPip] = useState(false);
   const [scrubFraction, setScrubFraction] = useState<number | null>(null);
   const [hoverFraction, setHoverFraction] = useState<number | null>(null);
   const [toastText, setToastText] = useState<string | null>(null);
 
   const scrubberRef = useRef<HTMLDivElement>(null);
+  const speedAnchorRef = useRef<HTMLDivElement>(null);
+  const speedTriggerRef = useRef<HTMLButtonElement>(null);
   const toastTimer = useRef(0);
   const activePointerId = useRef<number | null>(null);
-  const pipSupported = typeof document !== "undefined" && Boolean(document.pictureInPictureEnabled);
+  const wasInPipRef = useRef(false);
+  const onPipEnteredRef = useRef(onPipEntered);
+  onPipEnteredRef.current = onPipEntered;
+
+  const webkitPlayer = videoRef.current as WebkitVideo | null;
+  const standardPipSupported = typeof document !== "undefined" && Boolean(document.pictureInPictureEnabled);
+  const webkitPipSupported = Boolean(webkitPlayer?.webkitSupportsPresentationMode?.("picture-in-picture"));
+  const pipSupported = standardPipSupported || webkitPipSupported;
 
   const flashToast = useCallback((label: string) => {
     setToastText(label);
     window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToastText(null), 900);
+    toastTimer.current = window.setTimeout(() => setToastText(null), 950);
   }, []);
 
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
   useEffect(() => {
-    setPlaying(false);
+    onSpeedMenuChange?.(speedOpen);
+  }, [speedOpen, onSpeedMenuChange]);
+
+  useEffect(() => {
+    onPipChange?.(isPip);
+  }, [isPip, onPipChange]);
+
+  const exitPipIfActive = useCallback(() => {
+    void exitPipOnElement(videoRef.current);
+    setIsPip(false);
+  }, [videoRef]);
+
+  // Reset per-item playback telemetry unless reclaiming a live PiP <video> for the same item.
+  useEffect(() => {
     setBuffering(false);
-    setCurrentTime(0);
-    setDuration(durationHint && Number.isFinite(durationHint) ? durationHint : 0);
-    setBufferedEnd(0);
     setScrubFraction(null);
     setHoverFraction(null);
     setToastText(null);
-  }, [mediaId, durationHint]);
+    setSpeedOpen(false);
 
-  useEffect(() => {
-    const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener("fullscreenchange", onFs);
-    return () => document.removeEventListener("fullscreenchange", onFs);
-  }, []);
-
-  useEffect(() => {
     const player = videoRef.current;
-    if (!player) return;
-
-    const sync = () => {
+    const isReclaimedLive = Boolean(player && player.readyState >= 1 && (player.currentTime > 0 || !player.paused));
+    if (isReclaimedLive && player) {
       const dur = Number.isFinite(player.duration) && player.duration > 0
         ? player.duration
         : (durationHint && Number.isFinite(durationHint) ? durationHint : 0);
       setDuration(dur);
       setCurrentTime(player.currentTime || 0);
-      setBufferedEnd(bufferedEndFor(player, player.currentTime || 0));
+      setPlaying(!player.paused && !player.ended);
+      setEnded(Boolean(player.ended));
+      setSpeed(player.playbackRate || 1);
+      setVolume(player.volume);
+      setMuted(player.muted);
+      setIsPip(isVideoInPip(player));
+      return;
+    }
+
+    setPlaying(false);
+    setEnded(false);
+    setCurrentTime(0);
+    setDuration(durationHint && Number.isFinite(durationHint) ? durationHint : 0);
+    setBufferedEnd(0);
+    setSpeed(1);
+    setIsPip(false);
+
+    const savedVol = readSavedVolume();
+    const savedMuted = readSavedMuted();
+    setVolume(savedVol);
+    setMuted(savedMuted);
+    if (player) {
+      player.playbackRate = 1;
+      player.volume = savedVol;
+      player.muted = savedMuted;
+    }
+  }, [mediaId, durationHint, videoRef]);
+
+  // Close speed menu on outside pointerdown or Escape.
+  useEffect(() => {
+    if (!speedOpen) return;
+    const onPointerDown = (event: Event) => {
+      const target = event.target as HTMLElement | null;
+      if (target && !speedAnchorRef.current?.contains(target)) {
+        setSpeedOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [speedOpen]);
+
+  useEffect(() => {
+    const player = videoRef.current as WebkitVideo | null;
+    if (!player) return;
+
+    // Apply persisted audio preferences only for freshly mounted videos (preserve reclaimed live state).
+    const isReclaimed = player.readyState >= 1 && (player.currentTime > 0 || !player.paused);
+    if (!isReclaimed) {
+      const savedVol = readSavedVolume();
+      const savedMuted = readSavedMuted();
+      if (Math.abs(player.volume - savedVol) > 0.001) player.volume = savedVol;
+      if (player.muted !== savedMuted) player.muted = savedMuted;
+    }
+
+    const sync = () => {
+      const dur = Number.isFinite(player.duration) && player.duration > 0
+        ? player.duration
+        : (durationHint && Number.isFinite(durationHint) ? durationHint : 0);
+      const time = player.currentTime || 0;
+      setDuration(dur);
+      setCurrentTime(time);
+      setBufferedEnd(bufferedEndFor(player, time));
       setMuted(player.muted);
       setVolume(player.volume);
       setSpeed(player.playbackRate || 1);
       setPlaying(!player.paused && !player.ended);
+      setEnded(Boolean(player.ended));
+      setIsPip(isVideoInPip(player));
     };
 
-    const onPlay = () => { setPlaying(true); setBuffering(false); };
+    const onPlay = () => { setPlaying(true); setEnded(false); setBuffering(false); };
     const onPause = () => { setPlaying(false); setBuffering(false); };
-    const onEnded = () => { setPlaying(false); setBuffering(false); };
+    const onEnded = () => {
+      setPlaying(false);
+      setEnded(true);
+      setBuffering(false);
+      const dur = Number.isFinite(player.duration) && player.duration > 0
+        ? player.duration
+        : (durationHint && Number.isFinite(durationHint) ? durationHint : 0);
+      if (dur > 0) setCurrentTime(dur);
+    };
     const onWaiting = () => setBuffering(true);
     const onReady = () => { setBuffering(false); sync(); };
-    const onEnterPip = () => setIsPip(true);
-    const onLeavePip = () => setIsPip(false);
+    wasInPipRef.current = isVideoInPip(player);
+    const onEnterPip = () => {
+      setIsPip(true);
+      if (!wasInPipRef.current) {
+        wasInPipRef.current = true;
+        onPipEnteredRef.current?.();
+      }
+    };
+    const onLeavePip = () => {
+      wasInPipRef.current = false;
+      setIsPip(false);
+    };
+    const onWebkitMode = () => {
+      const active = player.webkitPresentationMode === "picture-in-picture";
+      setIsPip(active);
+      if (active && !wasInPipRef.current) {
+        wasInPipRef.current = true;
+        onPipEnteredRef.current?.();
+      } else if (!active) {
+        wasInPipRef.current = false;
+      }
+    };
 
     sync();
     player.addEventListener("timeupdate", sync);
@@ -121,6 +305,7 @@ export function VideoControls({
     player.addEventListener("canplay", onReady);
     player.addEventListener("enterpictureinpicture", onEnterPip);
     player.addEventListener("leavepictureinpicture", onLeavePip);
+    player.addEventListener("webkitpresentationmodechanged", onWebkitMode);
 
     return () => {
       player.removeEventListener("timeupdate", sync);
@@ -137,8 +322,9 @@ export function VideoControls({
       player.removeEventListener("canplay", onReady);
       player.removeEventListener("enterpictureinpicture", onEnterPip);
       player.removeEventListener("leavepictureinpicture", onLeavePip);
+      player.removeEventListener("webkitpresentationmodechanged", onWebkitMode);
     };
-  }, [videoRef, mediaId, waitingForFrame, durationHint]);
+  }, [videoRef, videoKey, mediaId, waitingForFrame, durationHint]);
 
   const effectiveDuration = duration > 0 ? duration : 0;
   const activeFraction = scrubFraction !== null
@@ -153,23 +339,31 @@ export function VideoControls({
     return clamp((clientX - rect.left) / rect.width, 0, 1);
   };
 
-  const applySeek = (fraction: number) => {
+  const applySeek = useCallback((fraction: number) => {
     const player = videoRef.current;
     if (!player || effectiveDuration <= 0) return;
     const target = clamp(fraction * effectiveDuration, 0, effectiveDuration);
     player.currentTime = target;
     setCurrentTime(target);
-  };
+    if (target < effectiveDuration - 0.15) setEnded(false);
+  }, [videoRef, effectiveDuration]);
 
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     const player = videoRef.current;
     if (!player) return;
     onWake();
-    if (player.paused || player.ended) void player.play().catch(() => {});
+    if (player.ended || ended) {
+      player.currentTime = 0;
+      setCurrentTime(0);
+      setEnded(false);
+      void player.play().catch(() => {});
+      return;
+    }
+    if (player.paused) void player.play().catch(() => {});
     else player.pause();
-  };
+  }, [videoRef, onWake, ended]);
 
-  const skipBy = (delta: number) => {
+  const skipBy = useCallback((delta: number) => {
     const player = videoRef.current;
     if (!player) return;
     onWake();
@@ -177,41 +371,167 @@ export function VideoControls({
     const next = clamp((player.currentTime || 0) + delta, 0, max);
     player.currentTime = next;
     setCurrentTime(next);
+    if (effectiveDuration <= 0 || next < effectiveDuration - 0.15) setEnded(false);
     flashToast(delta < 0 ? `−${Math.abs(delta)}s` : `+${delta}s`);
-  };
+  }, [videoRef, onWake, effectiveDuration, flashToast]);
 
-  const toggleMute = () => {
+  const toggleMute = useCallback(() => {
     const player = videoRef.current;
     if (!player) return;
     onWake();
     const nextMuted = !player.muted;
     player.muted = nextMuted;
     if (!nextMuted && player.volume === 0) player.volume = 0.7;
+    setMuted(player.muted);
+    setVolume(player.volume);
+    saveVolumePref(player.volume, player.muted);
     flashToast(nextMuted ? "Muted" : "Unmuted");
-  };
+  }, [videoRef, onWake, flashToast]);
 
-  const cycleSpeed = () => {
+  const adjustVolume = useCallback((delta: number) => {
     const player = videoRef.current;
     if (!player) return;
     onWake();
-    const idx = SPEEDS.findIndex(rate => Math.abs(rate - speed) < 0.01);
-    const next = SPEEDS[(idx + 1) % SPEEDS.length];
-    player.playbackRate = next;
-    setSpeed(next);
-    flashToast(`${next}×`);
-  };
+    const baseVol = player.muted ? 0 : player.volume;
+    const nextVol = clamp(Math.round((baseVol + delta) * 20) / 20, 0, 1);
+    const nextMuted = nextVol === 0;
+    player.volume = nextVol;
+    player.muted = nextMuted;
+    setVolume(nextVol);
+    setMuted(nextMuted);
+    saveVolumePref(nextVol, nextMuted);
+    flashToast(nextMuted ? "Muted" : `Volume ${Math.round(nextVol * 100)}%`);
+  }, [videoRef, onWake, flashToast]);
 
-  const togglePip = async () => {
+  const selectSpeed = useCallback((rate: number) => {
     const player = videoRef.current;
+    if (!player) return;
+    onWake();
+    player.playbackRate = rate;
+    setSpeed(rate);
+    setSpeedOpen(false);
+    flashToast(`${rate}×`);
+  }, [videoRef, onWake, flashToast]);
+
+  const togglePip = useCallback(async () => {
+    const player = videoRef.current as WebkitVideo | null;
     if (!player || !pipSupported) return;
     onWake();
-    try {
-      if (document.pictureInPictureElement === player) await document.exitPictureInPicture();
-      else await player.requestPictureInPicture();
-    } catch {
-      // Picture-in-Picture requires user-gesture support in some browsers.
+    if (player.readyState < 1) {
+      flashToast("Loading video…");
+      return;
     }
-  };
+    try {
+      if (typeof document !== "undefined" && document.pictureInPictureElement === player) {
+        await document.exitPictureInPicture();
+        setIsPip(false);
+      } else if (player.webkitPresentationMode === "picture-in-picture") {
+        player.webkitSetPresentationMode?.("inline");
+        setIsPip(false);
+      } else if (typeof player.requestPictureInPicture === "function" && document.pictureInPictureEnabled) {
+        await player.requestPictureInPicture();
+        setIsPip(true);
+        if (!wasInPipRef.current) {
+          wasInPipRef.current = true;
+          onPipEnteredRef.current?.();
+        }
+      } else if (player.webkitSupportsPresentationMode?.("picture-in-picture")) {
+        player.webkitSetPresentationMode?.("picture-in-picture");
+        setIsPip(true);
+        if (!wasInPipRef.current) {
+          wasInPipRef.current = true;
+          onPipEnteredRef.current?.();
+        }
+      } else {
+        flashToast("Picture in Picture unavailable");
+      }
+    } catch {
+      flashToast("Picture in Picture unavailable");
+    }
+  }, [videoRef, pipSupported, onWake, flashToast]);
+
+  useImperativeHandle(ref, () => ({
+    togglePlay,
+    skipBy,
+    toggleMute,
+    adjustVolume,
+    closeSpeedMenu: () => {
+      if (!speedOpen) return false;
+      setSpeedOpen(false);
+      speedTriggerRef.current?.focus();
+      return true;
+    },
+    exitPipIfActive,
+  }), [togglePlay, skipBy, toggleMute, adjustVolume, speedOpen, exitPipIfActive]);
+
+  // Media Session integration for OS / Lock Screen / Headphone controls.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      if (typeof MediaMetadata !== "undefined") {
+        ms.metadata = new MediaMetadata({
+          title: mediaName,
+          artist: "Face Hunger",
+          artwork: [{ src: `/api/media/${mediaId}/thumbnail` }],
+        });
+      }
+    } catch {
+      // Ignore MediaMetadata errors.
+    }
+    const setHandler = (action: MediaSessionAction, handler: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Unsupported MediaSessionAction in this browser.
+      }
+    };
+    setHandler("play", () => togglePlay());
+    setHandler("pause", () => {
+      const player = videoRef.current;
+      if (player && !player.paused) player.pause();
+    });
+    setHandler("seekbackward", details => skipBy(-(details.seekOffset || 10)));
+    setHandler("seekforward", details => skipBy(details.seekOffset || 10));
+    setHandler("seekto", details => {
+      const player = videoRef.current;
+      if (!player || details.seekTime == null || effectiveDuration <= 0) return;
+      const target = clamp(details.seekTime, 0, effectiveDuration);
+      player.currentTime = target;
+      setCurrentTime(target);
+    });
+    setHandler("previoustrack", hasPrev ? () => onStep(-1) : null);
+    setHandler("nexttrack", hasNext ? () => onStep(1) : null);
+
+    return () => {
+      // If a PiP video was parked on close, pipSession owns MediaSession handlers now.
+      if (getParkedPip()) return;
+      setHandler("play", null);
+      setHandler("pause", null);
+      setHandler("seekbackward", null);
+      setHandler("seekforward", null);
+      setHandler("seekto", null);
+      setHandler("previoustrack", null);
+      setHandler("nexttrack", null);
+    };
+  }, [mediaId, mediaName, hasPrev, hasNext, onStep, togglePlay, skipBy, effectiveDuration, videoRef]);
+
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      ms.playbackState = playing ? "playing" : "paused";
+      if (effectiveDuration > 0 && Number.isFinite(currentTime) && currentTime <= effectiveDuration) {
+        ms.setPositionState({
+          duration: effectiveDuration,
+          playbackRate: speed || 1,
+          position: Math.max(0, currentTime),
+        });
+      }
+    } catch {
+      // Ignore invalid position state transitions.
+    }
+  }, [playing, effectiveDuration, currentTime, speed]);
 
   const onScrubPointerDown = (event: PointerEvent<HTMLDivElement>) => {
     event.stopPropagation();
@@ -259,25 +579,49 @@ export function VideoControls({
     onWake();
     player.currentTime = next;
     setCurrentTime(next);
+    if (next < effectiveDuration - 0.15) setEnded(false);
   };
 
   const previewFrac = scrubFraction ?? hoverFraction;
   const volumeIcon = muted || volume === 0 ? "volumeMute" : volume < 0.5 ? "volumeLow" : "volume";
+  const volumePercent = `${Math.round((muted ? 0 : volume) * 100)}%`;
+  const centerIsSpinner = waitingForFrame || (buffering && playing);
+  const centerIsEnded = !centerIsSpinner && ended;
+  const showCenterOverlay = !isPip && (waitingForFrame || !playing || buffering);
 
   return <>
-    {!waitingForFrame && (!playing || buffering) && (
+    {isPip && (
+      <div
+        className="pv-pip-overlay"
+        role="region"
+        aria-label="Picture in Picture active"
+        onTouchStart={event => event.stopPropagation()}
+        onTouchEnd={event => event.stopPropagation()}
+        onClick={event => event.stopPropagation()}
+      >
+        <Icon name="pip" size={28} />
+        <p>Playing in Picture-in-Picture</p>
+        <button type="button" className="pv-pill pv-pill-primary" onClick={() => void togglePip()}>
+          Return to viewer
+        </button>
+      </div>
+    )}
+
+    {showCenterOverlay && (
       <button
         type="button"
-        className={`pv-center-play${buffering && playing ? " is-buffering" : ""}`}
-        aria-label={buffering && playing ? "Buffering video" : "Play video"}
+        className={`pv-center-play${centerIsSpinner ? " is-buffering" : centerIsEnded ? " is-ended" : " is-play"}`}
+        aria-label={centerIsSpinner ? "Loading video" : centerIsEnded ? "Replay video" : "Play video"}
         onTouchStart={event => event.stopPropagation()}
         onTouchEnd={event => event.stopPropagation()}
         onClick={event => {
           event.stopPropagation();
-          togglePlay();
+          if (!centerIsSpinner) togglePlay();
         }}
       >
-        {buffering && playing ? <span className="pv-center-spinner" aria-hidden="true" /> : <Icon name="play" size={26} />}
+        {centerIsSpinner
+          ? <span className="pv-center-spinner" aria-hidden="true" />
+          : <Icon name={centerIsEnded ? "replay" : "play"} size={26} />}
       </button>
     )}
 
@@ -295,7 +639,7 @@ export function VideoControls({
       inert={!visible}
       onMouseEnter={() => onHoverChange(true)}
       onMouseLeave={() => {
-        if (activePointerId.current === null) onHoverChange(false);
+        if (activePointerId.current === null && !speedOpen) onHoverChange(false);
       }}
       onTouchStart={event => event.stopPropagation()}
       onTouchMove={event => event.stopPropagation()}
@@ -347,10 +691,10 @@ export function VideoControls({
             type="button"
             className="pv-vd-btn pv-vd-play"
             onClick={togglePlay}
-            aria-label={playing ? "Pause" : "Play"}
-            title={playing ? "Pause (K)" : "Play (K)"}
+            aria-label={playing ? "Pause" : ended ? "Replay" : "Play"}
+            title={playing ? "Pause (K)" : ended ? "Replay (K)" : "Play (K)"}
           >
-            <Icon name={playing ? "pause" : "play"} size={18} />
+            <Icon name={playing ? "pause" : ended ? "replay" : "play"} size={18} />
           </button>
           <button
             type="button"
@@ -359,7 +703,8 @@ export function VideoControls({
             aria-label="Back 10 seconds"
             title="Back 10s (J)"
           >
-            <Icon name="skipBack" size={18} />
+            <Icon name="skipBack" size={20} />
+            <span className="pv-vd-skip-num" aria-hidden="true">10</span>
           </button>
           <button
             type="button"
@@ -368,7 +713,8 @@ export function VideoControls({
             aria-label="Forward 10 seconds"
             title="Forward 10s (L)"
           >
-            <Icon name="skipForward" size={18} />
+            <Icon name="skipForward" size={20} />
+            <span className="pv-vd-skip-num" aria-hidden="true">10</span>
           </button>
           <span className="pv-vd-time" aria-label="Playback time">
             <strong>{timeLabel(displayTime)}</strong>
@@ -396,6 +742,7 @@ export function VideoControls({
               max={1}
               step={0.05}
               value={muted ? 0 : volume}
+              style={{ "--pv-vol-pct": volumePercent } as CSSProperties}
               aria-label="Volume"
               onChange={event => {
                 const player = videoRef.current;
@@ -403,20 +750,52 @@ export function VideoControls({
                 const next = Number(event.currentTarget.value);
                 player.volume = next;
                 player.muted = next === 0;
+                setVolume(next);
+                setMuted(next === 0);
+                saveVolumePref(next, next === 0);
                 onWake();
               }}
             />
           </div>
 
-          <button
-            type="button"
-            className="pv-vd-speed"
-            onClick={cycleSpeed}
-            aria-label={`Playback speed ${speed}x`}
-            title="Playback speed"
-          >
-            {speed}×
-          </button>
+          <div ref={speedAnchorRef} className="pv-speed-anchor">
+            <button
+              ref={speedTriggerRef}
+              type="button"
+              className={`pv-vd-speed${speed !== 1 || speedOpen ? " is-active" : ""}`}
+              onClick={() => {
+                onWake();
+                setSpeedOpen(open => !open);
+              }}
+              aria-label={`Playback speed ${speed}x`}
+              aria-haspopup="menu"
+              aria-expanded={speedOpen}
+              title="Playback speed"
+            >
+              {speed}×
+            </button>
+            {speedOpen && (
+              <div className="pv-speed-menu" role="menu" aria-label="Playback speed">
+                {SPEEDS.map(rate => {
+                  const active = Math.abs(speed - rate) < 0.01;
+                  return (
+                    <button
+                      key={rate}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      className={`pv-speed-item${active ? " is-selected" : ""}`}
+                      onClick={() => selectSpeed(rate)}
+                    >
+                      <span>{rate}×</span>
+                      {rate === 1 && !active && <span className="pv-speed-note">Normal</span>}
+                      {active && <Icon name="check" size={14} />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
 
           {pipSupported && (
             <button
@@ -448,4 +827,4 @@ export function VideoControls({
       </div>
     </div>
   </>;
-}
+});

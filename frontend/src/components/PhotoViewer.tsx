@@ -7,6 +7,16 @@ import { useAction, useApp } from "../context";
 import { hasGeometry, type Aspect, type Crop } from "../editGeometry";
 import { refreshData, useResource } from "../hooks";
 import { lockBodyScroll } from "../lib/scrollLock";
+import {
+  atomicMove,
+  exitPipOnElement,
+  getParkedPip,
+  isVideoInPip,
+  parkPipVideo,
+  reclaimParkedPip,
+  stopParkedPip,
+  type WebkitVideo,
+} from "../lib/pipSession";
 import { apiKey, fetchApi, queryClient } from "../queryClient";
 import type { Face, MediaDetail } from "../types";
 import { Icon } from "./Icon";
@@ -14,7 +24,7 @@ import { InfoPanel } from "./InfoPanel";
 import { EditCanvas, type EditDetail } from "./PhotoEdits";
 import { ConfirmDialog, Thumbnail } from "./ui";
 import { SubjectLift } from "./viewer/SubjectLift";
-import { VideoControls } from "./viewer/VideoControls";
+import { VideoControls, type VideoControlsHandle } from "./viewer/VideoControls";
 import { useVideoPlayback } from "./viewer/useVideoPlayback";
 
 const FADE_MS = 180;
@@ -77,7 +87,13 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
   const [menu, setMenu] = useState(false);
   const [controls, setControls] = useState(true);
   const [videoPlaying, setVideoPlaying] = useState(false);
-  const controlsVisible = controls || (videoView && !videoPlaying);
+  const [videoPip, setVideoPip] = useState(false);
+  const [speedMenuOpen, setSpeedMenuOpen] = useState(false);
+  const [videoMountKey, setVideoMountKey] = useState(0);
+  const [isFullscreen, setIsFullscreen] = useState(() => Boolean(
+    document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement,
+  ));
+  const controlsVisible = controls || speedMenuOpen || videoPip || (videoView && !videoPlaying);
   const [loaded, setLoaded] = useState<{ id: number; ratio: number } | null>(null);
   const [videoSize, setVideoSize] = useState<{ id: number; version: number; ratio: number } | null>(null);
   const [videoFrameLoaded, setVideoFrameLoaded] = useState<{ id: number; version: number } | null>(null);
@@ -105,7 +121,11 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
   const root = useRef<HTMLDialogElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
+  const videoSlotRef = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
+  const videoControlsRef = useRef<VideoControlsHandle>(null);
+  const desktopClickTimer = useRef(0);
+  const lastVideoTap = useRef<{ time: number; zone: "left" | "center" | "right" } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const menuButtonRef = useRef<HTMLButtonElement>(null);
   const closeTimer = useRef<number>(0);
@@ -115,10 +135,14 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
   useEffect(() => { pendingSeek.current = timestamp; }, [id, timestamp]);
   useEffect(() => {
     window.clearTimeout(swipeTimer.current);
+    window.clearTimeout(desktopClickTimer.current);
     swipePending.current = false;
+    lastVideoTap.current = null;
     setZoom(1); setSelectedFace(initialFaceId); setTime(0);
     setVideoFrameLoaded(null);
     setVideoPlaying(false);
+    setVideoPip(false);
+    setSpeedMenuOpen(false);
     setCropping(false); setDraft(null); setMenu(false);
   }, [id, initialFaceId]);
 
@@ -198,17 +222,29 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
     return true;
   };
 
+  const exitActiveFullscreen = useCallback(async () => {
+    const webkitDoc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+    else if (webkitDoc.webkitFullscreenElement) await webkitDoc.webkitExitFullscreen?.();
+  }, []);
+
   const close = useCallback(() => {
     if (closeTimer.current) return;
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    void exitActiveFullscreen();
     if (flyHomeRef.current()) return;
     setPhase("closing");
     closeTimer.current = window.setTimeout(() => {
       closeTimer.current = 0;
       onClose();
     }, FADE_MS);
-  }, [onClose]);
-  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+  }, [onClose, exitActiveFullscreen]);
+  useEffect(() => () => {
+    window.clearTimeout(closeTimer.current);
+    window.clearTimeout(desktopClickTimer.current);
+  }, []);
 
   useEffect(() => {
     if (!menu) return;
@@ -261,6 +297,35 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
     };
   }, []);
 
+  useEffect(() => {
+    const syncFs = () => {
+      const webkitDoc = document as Document & { webkitFullscreenElement?: Element | null };
+      const player = video.current as (WebkitVideo & { webkitDisplayingFullscreen?: boolean }) | null;
+      setIsFullscreen(Boolean(document.fullscreenElement || webkitDoc.webkitFullscreenElement || player?.webkitDisplayingFullscreen));
+    };
+    const onWebkitBegin = () => setIsFullscreen(true);
+    const onWebkitEnd = () => syncFs();
+    const player = video.current;
+    document.addEventListener("fullscreenchange", syncFs);
+    document.addEventListener("webkitfullscreenchange", syncFs);
+    player?.addEventListener("webkitbeginfullscreen", onWebkitBegin);
+    player?.addEventListener("webkitendfullscreen", onWebkitEnd);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFs);
+      document.removeEventListener("webkitfullscreenchange", syncFs);
+      player?.removeEventListener("webkitbeginfullscreen", onWebkitBegin);
+      player?.removeEventListener("webkitendfullscreen", onWebkitEnd);
+    };
+  }, [id, isVideo, playback.ready, videoMountKey]);
+
+  // If another video is opened while PiP is running in the background, stop the PiP video immediately.
+  useEffect(() => {
+    if (!videoView) return;
+    const parked = getParkedPip();
+    if (parked && parked.mediaId !== id) {
+      void stopParkedPip();
+    }
+  }, [id, videoView]);
   // Controls show on interaction and hide after IDLE_MS of rest (never while a menu is open or a control is hovered).
   const wake = useCallback(() => {
     setControls(prev => {
@@ -269,27 +334,34 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
     });
     window.clearTimeout(idle.current);
     idle.current = window.setTimeout(() => {
-      if (!hovering.current && !root.current?.querySelector(":focus-visible")) setControls(false);
+      if (!hovering.current && !speedMenuOpen && !videoPip && !root.current?.querySelector(":focus-visible")) setControls(false);
     }, IDLE_MS);
-  }, []);
+  }, [speedMenuOpen, videoPip]);
   const toggleControls = useCallback(() => {
     window.clearTimeout(idle.current);
     setControls(prev => {
       const next = !prev;
       if (next) {
         idle.current = window.setTimeout(() => {
-          if (!hovering.current && !root.current?.querySelector(":focus-visible")) setControls(false);
+          if (!hovering.current && !speedMenuOpen && !videoPip && !root.current?.querySelector(":focus-visible")) setControls(false);
         }, IDLE_MS);
       }
       return next;
     });
-  }, []);
+  }, [speedMenuOpen, videoPip]);
   const onMouseMoveRoot = useCallback(() => {
     if (performance.now() - lastTouchTime.current < 600) return;
     wake();
   }, [wake]);
   useEffect(() => { wake(); return () => window.clearTimeout(idle.current); }, [wake]);
-  useEffect(() => { if (menu) { window.clearTimeout(idle.current); setControls(true); } else wake(); }, [menu, wake]);
+  useEffect(() => {
+    if (menu || speedMenuOpen || videoPip) {
+      window.clearTimeout(idle.current);
+      setControls(true);
+    } else {
+      wake();
+    }
+  }, [menu, speedMenuOpen, videoPip, wake]);
   const holdControls = useCallback((over: boolean) => {
     hovering.current = over;
     if (!over && root.current) wake();
@@ -300,6 +372,8 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
   const hasNext = index < total - 1;
   const step = useCallback(async (delta: -1 | 1) => {
     if ((delta < 0 && !hasPrev) || (delta > 0 && !hasNext)) return false;
+    if (isVideoInPip(video.current)) await exitPipOnElement(video.current);
+    await stopParkedPip();
     setMenu(false);
     try {
       return await onStep(delta);
@@ -326,33 +400,203 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
 
   const fullscreen = useCallback(async () => {
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await document.documentElement.requestFullscreen();
+      const webkitDoc = document as Document & {
+        webkitFullscreenElement?: Element | null;
+        webkitExitFullscreen?: () => Promise<void> | void;
+      };
+      const webkitEl = document.documentElement as HTMLElement & {
+        webkitRequestFullscreen?: () => Promise<void> | void;
+      };
+      const webkitPlayer = video.current as (WebkitVideo & { webkitDisplayingFullscreen?: boolean }) | null;
+      if (document.fullscreenElement || webkitDoc.webkitFullscreenElement) {
+        await exitActiveFullscreen();
+      } else if (typeof document.documentElement.requestFullscreen === "function") {
+        await document.documentElement.requestFullscreen();
+      } else if (typeof webkitEl.webkitRequestFullscreen === "function") {
+        await webkitEl.webkitRequestFullscreen();
+      } else if (webkitPlayer?.webkitEnterFullscreen) {
+        webkitPlayer.webkitEnterFullscreen();
+      } else {
+        notify("Fullscreen is not available in this browser.", true);
+      }
     } catch {
+      const webkitPlayer = video.current as WebkitVideo | null;
+      if (webkitPlayer?.webkitEnterFullscreen) {
+        try {
+          webkitPlayer.webkitEnterFullscreen();
+          return;
+        } catch {
+          // Fall through to toast notification.
+        }
+      }
       notify("Fullscreen is not available in this browser.", true);
     }
-  }, [notify]);
+  }, [notify, exitActiveFullscreen]);
 
   const photoGeometry = !!edits.data && hasGeometry(edits.data.edit);
   const waitingForVideoFrame = isVideo && (videoFrameLoaded?.id !== id || videoFrameLoaded.version !== playback.version);
-  const markVideoFrame = (player: HTMLVideoElement) => {
+  const markVideoFrame = useCallback((player: HTMLVideoElement) => {
     if (player.readyState >= 2) {
       setVideoFrameLoaded(current => current?.id === id && current.version === playback.version
         ? current : { id, version: playback.version });
     }
+  }, [id, playback.version]);
+  const videoHostState = useRef({
+    id,
+    version: playback.version,
+    paused,
+    facesEnabled: false,
+    info: false,
+    selectedFace: null as number | null,
+    onError: playback.onVideoError,
+    onLoaded: playback.onVideoLoaded,
+    markFrame: markVideoFrame,
+    wake,
+  });
+  videoHostState.current = {
+    id,
+    version: playback.version,
+    paused,
+    facesEnabled: isVideo ? !readOnly : boxes,
+    info,
+    selectedFace,
+    onError: playback.onVideoError,
+    onLoaded: playback.onVideoLoaded,
+    markFrame: markVideoFrame,
+    wake,
   };
-  const playVideo = () => {
-    wake();
-    void video.current?.play().catch(() => {});
-  };
+
+  const unavailable = Boolean(media && (media.missing || playback.error
+    || (media.kind === "photo" && previewError === media.id)
+    || (isVideo && playback.failed && !playback.converting && playback.ready && !playback.needsConvert)));
+
+  // Mount or reclaim the live <video> element inside .pv-video-slot so active PiP survives Back/close cleanly.
+  const canRenderVideoElement = Boolean(
+    media && isVideo && playback.ready && !unavailable && !media.offline && !playback.converting,
+  );
+  useLayoutEffect(() => {
+    const slot = videoSlotRef.current;
+    if (!canRenderVideoElement || !media || !slot) return;
+
+    const itemId = media.id;
+    const itemName = media.name;
+    const version = playback.version;
+
+    const reclaimed = reclaimParkedPip(itemId, version);
+    let el: HTMLVideoElement;
+    if (reclaimed) {
+      el = reclaimed;
+      atomicMove(slot, el);
+      el.className = "pv-image pv-loaded";
+      el.setAttribute("aria-label", itemName);
+    } else {
+      void stopParkedPip();
+      el = document.createElement("video");
+      el.className = "pv-image pv-loaded";
+      el.playsInline = true;
+      el.preload = "metadata";
+      el.poster = `/api/media/${itemId}/thumbnail`;
+      el.src = `/api/media/${itemId}/file?v=${version}`;
+      el.setAttribute("aria-label", itemName);
+      el.autoplay = !videoHostState.current.paused;
+      slot.appendChild(el);
+    }
+
+    video.current = el;
+    setVideoMountKey(k => k + 1);
+
+    if (reclaimed) {
+      videoHostState.current.markFrame(el);
+      setVideoPlaying(!el.paused && !el.ended);
+      if (el.videoHeight) {
+        setVideoSize({ id: itemId, version, ratio: el.videoWidth / el.videoHeight });
+      }
+    }
+
+    const onError = () => videoHostState.current.onError();
+    const onPlaying = () => {
+      videoHostState.current.markFrame(el);
+      setVideoPlaying(true);
+      videoHostState.current.wake();
+    };
+    const onPause = () => {
+      setVideoPlaying(false);
+      videoHostState.current.wake();
+    };
+    const onEnded = () => {
+      setVideoPlaying(false);
+      videoHostState.current.wake();
+    };
+    const onFrame = () => videoHostState.current.markFrame(el);
+    const onTimeUpdate = () => {
+      const s = videoHostState.current;
+      if (s.facesEnabled && s.info && s.selectedFace !== null) {
+        setTime(Math.round(el.currentTime * 5) / 5);
+      }
+    };
+    const onLoadedMetadata = () => {
+      const s = videoHostState.current;
+      s.onLoaded();
+      if (el.videoHeight) setVideoSize({ id: s.id, version: s.version, ratio: el.videoWidth / el.videoHeight });
+      if (pendingSeek.current === null) return;
+      const duration = el.duration;
+      el.currentTime = Math.max(0, Math.min(pendingSeek.current, Number.isFinite(duration) ? duration : pendingSeek.current));
+      pendingSeek.current = null;
+    };
+
+    el.addEventListener("error", onError);
+    el.addEventListener("playing", onPlaying);
+    el.addEventListener("pause", onPause);
+    el.addEventListener("ended", onEnded);
+    el.addEventListener("seeked", onFrame);
+    el.addEventListener("loadeddata", onFrame);
+    el.addEventListener("canplay", onFrame);
+    el.addEventListener("timeupdate", onTimeUpdate);
+    el.addEventListener("loadedmetadata", onLoadedMetadata);
+
+    return () => {
+      el.removeEventListener("error", onError);
+      el.removeEventListener("playing", onPlaying);
+      el.removeEventListener("pause", onPause);
+      el.removeEventListener("ended", onEnded);
+      el.removeEventListener("seeked", onFrame);
+      el.removeEventListener("loadeddata", onFrame);
+      el.removeEventListener("canplay", onFrame);
+      el.removeEventListener("timeupdate", onTimeUpdate);
+      el.removeEventListener("loadedmetadata", onLoadedMetadata);
+      if (video.current === el) video.current = null;
+
+      if (isVideoInPip(el)) {
+        parkPipVideo(el, { mediaId: itemId, mediaName: itemName, version });
+      } else {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+        el.remove();
+      }
+    };
+  }, [canRenderVideoElement, media?.id, media?.name, playback.version]); // eslint-disable-line react-hooks/exhaustive-deps
   const togglePlayVideo = useCallback(() => {
+    if (videoControlsRef.current) {
+      videoControlsRef.current.togglePlay();
+      return;
+    }
     const player = video.current;
     if (!player) return;
     wake();
-    if (player.paused || player.ended) void player.play().catch(() => {});
+    if (player.ended) {
+      player.currentTime = 0;
+      void player.play().catch(() => {});
+      return;
+    }
+    if (player.paused) void player.play().catch(() => {});
     else player.pause();
   }, [wake]);
   const seekBy = useCallback((delta: number) => {
+    if (videoControlsRef.current) {
+      videoControlsRef.current.skipBy(delta);
+      return;
+    }
     const player = video.current;
     if (!player) return;
     const max = Number.isFinite(player.duration) && player.duration > 0 ? player.duration : Number.MAX_SAFE_INTEGER;
@@ -361,6 +605,10 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
     setTime(next);
   }, []);
   const toggleMuteVideo = useCallback(() => {
+    if (videoControlsRef.current) {
+      videoControlsRef.current.toggleMute();
+      return;
+    }
     const player = video.current;
     if (!player) return;
     player.muted = !player.muted;
@@ -383,14 +631,15 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
       else if (key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+        if (isFullscreen) void exitActiveFullscreen();
+        else if (videoControlsRef.current?.closeSpeedMenu()) return;
         else if (menu) setMenu(false);
         else if (cropping) setCropping(false);
         else if (selectedFace !== null) setSelectedFace(null);
         else if (info) setInfo(false);
         else close();
       }
-      else if (isVideo && key === " " && !target?.closest("button, a, [role='slider']")) {
+      else if (isVideo && key === " " && !target?.closest("button, a, [role='slider'], [role='menuitem'], [role='menuitemradio']")) {
         event.preventDefault();
         togglePlayVideo();
       }
@@ -398,6 +647,14 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
       else if (isVideo && (key === "m" || key === "M")) { event.preventDefault(); toggleMuteVideo(); }
       else if (isVideo && (key === "j" || key === "J")) { event.preventDefault(); seekBy(-10); }
       else if (isVideo && (key === "l" || key === "L")) { event.preventDefault(); seekBy(10); }
+      else if (isVideo && key === "ArrowUp" && !menu && !speedMenuOpen && !info && !target?.closest(".pv-scrubber, input, button, a, [role='menuitemradio']")) {
+        event.preventDefault();
+        videoControlsRef.current?.adjustVolume(0.1);
+      }
+      else if (isVideo && key === "ArrowDown" && !menu && !speedMenuOpen && !info && !target?.closest(".pv-scrubber, input, button, a, [role='menuitemradio']")) {
+        event.preventDefault();
+        videoControlsRef.current?.adjustVolume(-0.1);
+      }
       else if (key === "i") setInfo(open => !open);
       else if (key === "f") void fullscreen();
       else if (key === "b" && media?.kind === "photo" && !readOnly) setBoxes(on => !on);
@@ -408,7 +665,7 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [step, menu, cropping, selectedFace, info, close, wake, fullscreen, canZoom, readOnly, media?.kind, isVideo, togglePlayVideo, toggleMuteVideo, seekBy]);
+  }, [step, menu, speedMenuOpen, isFullscreen, exitActiveFullscreen, cropping, selectedFace, info, close, wake, fullscreen, canZoom, readOnly, media?.kind, isVideo, togglePlayVideo, toggleMuteVideo, seekBy]);
 
   // Preload the neighbours' previews (or thumbnails for videos) and warm-cache Subject Lift masks for instant swiping.
   useEffect(() => {
@@ -462,7 +719,7 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
       return;
     }
     const target = event.target as HTMLElement | null;
-    if (target?.closest(".pv-subject-dock, .pv-video-dock, .pv-center-play, .pv-top, .pv-nav, .pv-info, button, a, input, select, textarea")) {
+    if (target?.closest(".pv-subject-dock, .pv-video-dock, .pv-speed-menu, .pv-pip-overlay, .pv-center-play, .pv-top, .pv-nav, .pv-info, button, a, input, select, textarea")) {
       touchGesture.current = null;
       return;
     }
@@ -534,9 +791,25 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
     if (!g.axis) {
       if (Math.hypot(dx, dy) < 10) {
         const target = event.target as HTMLElement | null;
+        const videoSurface = target?.closest(".pv-video-surface");
         const player = video.current;
-        if (target?.closest(".pv-video-swipe") && player?.paused) playVideo();
-        else toggleControls();
+        if (videoSurface && isVideo && playback.ready && !unavailable && !media?.offline) {
+          const rect = videoSurface.getBoundingClientRect();
+          const relX = rect.width > 0 ? ((touch ? touch.clientX : g.x0) - rect.left) / rect.width : 0.5;
+          const zone: "left" | "center" | "right" = relX < 0.35 ? "left" : relX > 0.65 ? "right" : "center";
+          const now = performance.now();
+          const prevTap = lastVideoTap.current;
+          if (zone !== "center" && prevTap && prevTap.zone === zone && now - prevTap.time < 280) {
+            lastVideoTap.current = null;
+            videoControlsRef.current?.skipBy(zone === "left" ? -10 : 10);
+            return;
+          }
+          lastVideoTap.current = { time: now, zone };
+          if (player && (player.paused || player.ended)) togglePlayVideo();
+          else toggleControls();
+        } else {
+          toggleControls();
+        }
       }
       return;
     }
@@ -624,14 +897,11 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
   const faces = (media?.faces ?? []).filter(face => face.id === selectedFace && !face.deleted_at
     && (media?.kind === "photo" || (face.timestamp !== null && Math.abs(face.timestamp - time) < 0.6)));
   const isRaw = !!media && RAW_EXT.test(media.name);
-  const unavailable = media && (media.missing || playback.error
-    || (media.kind === "photo" && previewError === media.id)
-    || (isVideo && playback.failed && !playback.converting && playback.ready && !playback.needsConvert));
   const openPersonFromDock = useCallback((personId: number, faceId: number) => {
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    void exitActiveFullscreen();
     onProfile(faceId, video.current?.currentTime ?? pendingSeek.current, video.current?.paused ?? paused);
     navigate(`/people/${personId}`);
-  }, [navigate, onProfile, paused]);
+  }, [navigate, onProfile, paused, exitActiveFullscreen]);
 
   const subjectLift = media && facesEnabled && !media.deleted_at && !cropping && (
     <SubjectLift key={media.id} media={media} stage={stageRef}
@@ -725,39 +995,10 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
               onLoad={({ currentTarget: img }) => setLoaded({ id: media.id, ratio: img.naturalWidth / img.naturalHeight })}
               onError={() => setPreviewError(media.id)} />
           )}
-          {isVideo && (
-            <video key={`${media.id}-${playback.version}`} ref={video} className="pv-image pv-loaded"
-              autoPlay={!paused} playsInline
-              preload="metadata" poster={`/api/media/${media.id}/thumbnail`}
-              src={`/api/media/${media.id}/file?v=${playback.version}`} aria-label={media.name}
-              onError={playback.onVideoError}
-              onPlaying={event => {
-                markVideoFrame(event.currentTarget);
-                setVideoPlaying(true);
-                wake();
-              }}
-              onPause={() => { setVideoPlaying(false); wake(); }}
-              onEnded={() => { setVideoPlaying(false); wake(); }}
-              onSeeked={event => markVideoFrame(event.currentTarget)}
-              onLoadedData={event => markVideoFrame(event.currentTarget)}
-              onCanPlay={event => markVideoFrame(event.currentTarget)}
-              onTimeUpdate={(event) => { if (facesEnabled && info && selectedFace !== null) setTime(Math.round(event.currentTarget.currentTime * 5) / 5); }}
-              onLoadedMetadata={(event) => {
-                playback.onVideoLoaded();
-                const player = event.currentTarget;
-                if (player.videoHeight) setVideoSize({ id, version: playback.version, ratio: player.videoWidth / player.videoHeight });
-                if (pendingSeek.current === null) return;
-                const duration = event.currentTarget.duration;
-                event.currentTarget.currentTime = Math.max(0, Math.min(pendingSeek.current, Number.isFinite(duration) ? duration : pendingSeek.current));
-                pendingSeek.current = null;
-              }} />
-          )}
-          {waitingForVideoFrame && <>
+          {isVideo && <div ref={videoSlotRef} className="pv-video-slot" />}
+          {waitingForVideoFrame && (
             <Thumbnail className="pv-video-poster" src={`/api/media/${media.id}/thumbnail?size=384`} alt="" icon="video" eager />
-            <button type="button" className="pv-icon pv-video-play" aria-label="Play video" onClick={playVideo}>
-              <Icon name="play" size={24} />
-            </button>
-          </>}
+          )}
           {isVideo && <div className="pv-video-swipe" aria-hidden="true" />}
           {(isVideo || loaded?.id === media.id) && subjectLift}
           {facesEnabled && info && faces.length > 0 && media.width && media.height && (
@@ -797,22 +1038,51 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
             return;
           }
           if (performance.now() - lastTouchTime.current < 450) return;
-          if (performance.now() - wokeAt.current < 350) return;
           if (zoom > 1 || cropping) return;
-          if (target?.closest(".pv-subject-dock, .pv-video-dock, .pv-center-play, .pv-top, .pv-nav, .pv-info, button, a, input, select, textarea")) return;
+          if (target?.closest(".pv-subject-dock, .pv-video-dock, .pv-speed-menu, .pv-pip-overlay, .pv-center-play, .pv-top, .pv-nav, .pv-info, .pv-face-box, button, a, input, select, textarea")) return;
+          if (isVideo && playback.ready && !unavailable && !media?.offline && target?.closest(".pv-video-surface")) {
+            window.clearTimeout(desktopClickTimer.current);
+            desktopClickTimer.current = window.setTimeout(() => {
+              desktopClickTimer.current = 0;
+              togglePlayVideo();
+            }, 210);
+            return;
+          }
+          if (performance.now() - wokeAt.current < 350) return;
           toggleControls();
+        }}
+        onDoubleClick={(event) => {
+          const target = event.target as HTMLElement | null;
+          if (zoom > 1 || cropping || menu) return;
+          if (target?.closest(".pv-subject-dock, .pv-video-dock, .pv-speed-menu, .pv-pip-overlay, .pv-center-play, .pv-top, .pv-nav, .pv-info, .pv-face-box, button, a, input, select, textarea")) return;
+          if (isVideo && playback.ready && !unavailable && !media?.offline && target?.closest(".pv-video-surface")) {
+            window.clearTimeout(desktopClickTimer.current);
+            desktopClickTimer.current = 0;
+            event.preventDefault();
+            void fullscreen();
+          }
         }}>
         {stage}
         {media && isVideo && playback.ready && !unavailable && !media.offline && !playback.converting && (
           <VideoControls
+            ref={videoControlsRef}
             videoRef={video}
+            videoKey={videoMountKey}
             mediaId={media.id}
+            mediaName={media.name}
             durationHint={media.duration}
             visible={controlsVisible && !info}
             waitingForFrame={waitingForVideoFrame}
+            isFullscreen={isFullscreen}
+            hasPrev={hasPrev}
+            hasNext={hasNext}
+            onStep={delta => { void step(delta); }}
             onWake={wake}
             onHoverChange={holdControls}
             onToggleFullscreen={() => void fullscreen()}
+            onPipChange={setVideoPip}
+            onPipEntered={close}
+            onSpeedMenuChange={setSpeedMenuOpen}
           />
         )}
         <div className="pv-top" {...hover}>
@@ -872,7 +1142,7 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
                 <div ref={menuRef} className="pv-menu" role="menu" aria-label="More options">
                   <Link role="menuitem" to={`/search?similar=${media.id}`} onClick={close}><Icon name="spark" size={18} />Find similar</Link>
                   <button type="button" role="menuitem" onClick={() => { setMenu(false); void fullscreen(); }}>
-                    <Icon name="expand" size={18} />{document.fullscreenElement ? "Exit full screen" : "Full screen"}</button>
+                    <Icon name={isFullscreen ? "compress" : "expand"} size={18} />{isFullscreen ? "Exit full screen" : "Full screen"}</button>
                   <button type="button" role="menuitem" disabled={action.busy} onClick={() => {
                     setMenu(false);
                     void action.run(() => mutate(`/media/${media.id}/reveal`), "Shown in Finder.");
@@ -925,7 +1195,7 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
             {media.duration != null && <p>{timeLabel(media.duration)}</p>}
           </div>}
         </section> : <InfoPanel media={media} onOpenProfile={() => {
-          if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+          void exitActiveFullscreen();
           onProfile(selectedFace, video.current?.currentTime ?? pendingSeek.current, video.current?.paused ?? paused);
         }} onClose={() => setInfo(false)} video={video} onSeek={seek}
           selectedFace={selectedFace} onSelectFace={pickFace} onClearFace={() => setSelectedFace(null)}
@@ -947,7 +1217,12 @@ export function PhotoViewer({ id, index, total, neighbors = [], timestamp = null
       <ConfirmDialog open={copyOpen} onClose={() => setCopyOpen(false)} title="Remove converted playback copy?"
         description="Permanently removes the generated MP4 from disk. Your original video stays untouched. To play it here again, convert it manually."
         label="Remove copy" refresh={false}
-        onConfirm={async () => { video.current?.pause(); await playback.removeCopy(); refreshData(); }} />
+        onConfirm={async () => {
+          if (isVideoInPip(video.current)) await exitPipOnElement(video.current);
+          video.current?.pause();
+          await playback.removeCopy();
+          refreshData();
+        }} />
     </dialog>,
     document.body,
   );

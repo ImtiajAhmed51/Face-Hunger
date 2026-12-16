@@ -1,5 +1,6 @@
-import { createContext, useCallback, useContext, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useLocation, useNavigationType } from "react-router-dom";
+import { onPipReturnRequest } from "../lib/pipSession";
 import { PhotoViewer } from "../components/PhotoViewer";
 
 /** Anything with an id: a Media row, or just ``{ id }``. */
@@ -47,6 +48,27 @@ export function ViewerProvider({ children, readOnly = false }: { children: React
   const navigation = useNavigationType();
   // Keep the virtual collection as well as the current item for Back/Forward.
   const returns = useRef(new Map<string, Open>());
+  const lastOpenRef = useRef<Open | null>(null);
+  useEffect(() => {
+    if (state) lastOpenRef.current = state;
+  }, [state]);
+  useEffect(() => onPipReturnRequest(meta => {
+    setState(current => {
+      if (current && current.id === meta.mediaId) return current;
+      const prev = lastOpenRef.current;
+      if (prev && prev.id === meta.mediaId) {
+        return { ...prev, timestamp: null, paused: false, faceId: null };
+      }
+      return {
+        source: listSource([{ id: meta.mediaId, kind: "video" }]),
+        index: 0,
+        id: meta.mediaId,
+        timestamp: null,
+        paused: false,
+        faceId: null,
+      };
+    });
+  }), []);
   useLayoutEffect(() => {
     setState(navigation === "POP" ? returns.current.get(location.key) ?? null : null);
   }, [location.key, navigation]);

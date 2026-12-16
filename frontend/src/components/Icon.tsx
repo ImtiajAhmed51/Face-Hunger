@@ -26,6 +26,7 @@ const paths = {
   check: "m5 12 4 4L19 6",
   trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7",
   restore: "M3 10a9 9 0 1 1 1 8M3 4v6h6M12 7v5l3 3",
+  replay: "M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5",
   download: "M12 3v12m-5-5 5 5 5-5M4 15v6h16v-6",
   folder: "M3 5h6l2 3h10v12H3Z",
   shield: "M12 2 3 6v6c0 5 9 10 9 10s9-5 9-10V6ZM8 12l3 3 5-6",
